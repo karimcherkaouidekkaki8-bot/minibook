@@ -1,0 +1,7 @@
+node_modules/
+.env
+*.log
+.DS_Store
+Thumbs.db
+# export des photos/vidéos : trop lourd pour Git
+db-export/media.*.json

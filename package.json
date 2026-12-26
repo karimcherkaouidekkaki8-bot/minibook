@@ -1,0 +1,20 @@
+{
+  "name": "minibook",
+  "version": "1.0.0",
+  "description": "Mini réseau social MongoDB (projet 9)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "setup-db": "node setup-db.js",
+    "set-passwords": "node set-passwords.js",
+    "export-db": "node export-db.js",
+    "import-db": "node import-db.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "mongodb": "^6.8.0"
+  },
+  "engines": {
+    "node": ">=20.12"
+  }
+}

@@ -1,0 +1,110 @@
+# minibook — mini réseau social (projet MongoDB n°9, 4IIR EMSI)
+
+Application web de type Facebook : comptes et connexion, fil d'actualité, profils, abonnements, posts avec photos/vidéos,
+likes, commentaires et messagerie privée avec pièces jointes. Tout est stocké dans MongoDB.
+
+**Repository :** `https://github.com/<votre-compte>/minibook` *(à remplacer par le vrai lien)*
+
+## Technologies et versions
+
+| Outil | Version |
+|---|---|
+| Node.js | 24 chez Karim (minimum requis : 20.12) |
+| npm | celui fourni avec Node |
+| Express | ^4.19.2 |
+| Driver MongoDB pour Node (`mongodb`) | ^6.8.0 |
+| MongoDB Server | Community 7.x ou 8.x *(vérifier avec `mongod --version` et compléter ici)* |
+| Interface | HTML + CSS + JavaScript pur (pas de framework) |
+| Mots de passe / sessions | module `crypto` de Node (scrypt, jeton de session hashé SHA-256) |
+| Photos / vidéos | GridFS (collections `media.files` et `media.chunks`) |
+
+## Installation et lancement
+
+```bash
+git clone https://github.com/<votre-compte>/minibook.git
+cd minibook
+npm install
+```
+
+1. Copiez `.env.example` en `.env` (PowerShell : `Copy-Item .env.example .env`) et adaptez-le si besoin.
+2. Préparez la base (voir plus bas) puis lancez :
+
+```bash
+npm start
+```
+
+Ouvrez http://localhost:3000.
+
+## Configuration MongoDB
+
+**Local (par défaut)** : installez MongoDB Community + Compass, laissez `MONGO_URI=mongodb://localhost:27017` dans `.env`.
+Base utilisée : `social`.
+
+**Atlas** : créez un cluster gratuit, un utilisateur de base de données, autorisez votre IP (Network Access), copiez la
+chaîne de connexion dans `MONGO_URI` du `.env`. Ne la mettez jamais dans Git.
+
+### Même données que Karim (export / import)
+
+Les données de test sont dans `db-export/*.json` (users, posts, likes, comments, messages). Les mots de passe et les
+sessions ne sont pas exportés. Sur une base vide :
+
+```bash
+npm run import-db       # importe les collections vides
+npm run setup-db        # règles de validation ($jsonSchema) + index
+npm run set-passwords   # mot de passe Test1234 pour tous les comptes importés
+```
+
+Pour mettre à jour l'export après avoir modifié vos données : `npm run export-db` (ajoutez `-- --with-media` pour inclure
+photos/vidéos, fichier lourd non versionné), puis commit des fichiers `db-export/`.
+
+## Structure
+
+| Fichier | Rôle |
+|---|---|
+| `server.js` | API Express : auth, posts, likes, commentaires, médias GridFS, messagerie |
+| `index.html` | Interface (page unique, routage par `#/...`) |
+| `config.js` | Lecture de `.env` |
+| `setup-db.js` | Validateurs `$jsonSchema`, collections et index |
+| `migrate-likes-comments.js` | Ancienne version : déplace likes/commentaires des posts vers leurs collections (inutile sur une base neuve) |
+| `set-passwords.js` | Donne un mot de passe aux comptes de test |
+| `export-db.js` / `import-db.js` | Export et import JSON de la base |
+
+Collections : `users`, `posts`, `likes`, `comments`, `messages`, `sessions`, `media.files`, `media.chunks`.
+
+## Fonctionnalités
+
+**Terminé**
+- Création de compte, connexion, déconnexion (scrypt, cookie HttpOnly, session TTL 7 jours, limite d'essais)
+- Fil d'actualité paginé, profils, suivre / ne plus suivre, suggestions, recherche de personnes
+- Posts avec texte, tags, photo ou vidéo (JPG/PNG/GIF/WEBP ≤ 8 Mo, MP4/WEBM ≤ 50 Mo, lecture vidéo par Range)
+- Likes et commentaires dans leurs propres collections, avec compteurs dans `posts`
+- Messagerie privée avec photos/vidéos, pastille de non-lus, mise à jour par polling (3 s)
+- Validation `$jsonSchema`, index (dont TTL sur `sessions`, unique sur `likes`)
+
+**Reste à faire / idées**
+- Tests automatiques et vrais tests de charge
+- Comparaison `explain()` COLLSCAN vs IXSCAN et rapport (sprint 1)
+- Supprimer / modifier un commentaire, un message ; modifier le profil, photo de profil
+- Temps réel avec WebSocket au lieu du polling ; notifications
+- Recherche de posts par tag, hashtags cliquables
+- Protection CSRF dédiée, vérification d'email, HTTPS (`COOKIE_SECURE=true`)
+- Nettoyage des anciens fichiers médias orphelins plus fin, limites de débit sur les routes d'envoi
+
+## Travailler à plusieurs avec Git
+
+Règle d'or : **personne ne travaille directement sur `main`**. Chacun a sa branche, puis ouvre une Pull Request.
+
+```bash
+git checkout main && git pull                 # partir de la dernière version
+git checkout -b feature/ma-fonctionnalite     # ma branche (ex. feature/notifications, fix/login-bug)
+# ... modifications ...
+git add .
+git commit -m "Message clair de ce qui a changé"
+git push -u origin feature/ma-fonctionnalite  # envoie MA branche sur GitHub
+```
+
+Sur GitHub : **Compare & pull request** → l'autre relit → **Merge**. Ensuite chacun fait `git checkout main && git pull`.
+Si `main` a avancé pendant que vous travailliez : `git checkout feature/ma-fonctionnalite && git merge main`, résolvez les
+conflits éventuels, puis `git push`.
+
+Ne jamais commiter : `.env`, `node_modules/`, mots de passe, chaînes de connexion Atlas.

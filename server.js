@@ -1,0 +1,873 @@
+const express = require("express");
+const path = require("path");
+const crypto = require("crypto");
+const { MongoClient, ObjectId, GridFSBucket } = require("mongodb");
+
+const { URI, DB_NAME, PORT, COOKIE_SECURE } = require("./config");
+const PAGE_SIZE = 10;
+const SESSION_MS = 7 * 24 * 60 * 60 * 1000; // une session dure 7 jours
+
+const app = express();
+app.use(express.json({ limit: "20kb" }));
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  next();
+});
+
+const client = new MongoClient(URI);
+let users, posts, sessions, messages, mediaFiles, bucket, likes, comments;
+let DUMMY_HASH; // sert à garder le même temps de réponse quand l'utilisateur n'existe pas
+
+// =====================================================================
+// 1. Outils
+// =====================================================================
+const oid = (v) => {
+  try {
+    return new ObjectId(String(v));
+  } catch {
+    return null;
+  }
+};
+
+const wrap = (fn) => (req, res) =>
+  fn(req, res).catch((e) => {
+    console.error(e);
+    res.status(500).json({ error: "Server error" });
+  });
+
+const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const pageNumber = (q) => Math.max(1, parseInt(q, 10) || 1);
+
+// Ce que le navigateur a le droit de savoir sur un utilisateur (jamais le hash du mot de passe)
+const userView = (u, me) => ({
+  _id: u._id,
+  username: u.username,
+  city: u.city,
+  bio: u.bio,
+  createdAt: u.createdAt,
+  followersCount: u.followersCount || 0,
+  followingCount: (u.following || []).length,
+  isFollowing: !!me && (me.following || []).some((f) => f.equals(u._id)),
+  isMe: !!me && me._id.equals(u._id),
+});
+
+// Les commentaires ne stockent que userId : on ajoute le nom pour l'affichage
+async function addUsernames(comments) {
+  const ids = [...new Set(comments.map((c) => String(c.userId)))].map(
+    (id) => new ObjectId(id)
+  );
+  if (!ids.length) return comments;
+  const found = await users
+    .find({ _id: { $in: ids } }, { projection: { username: 1 } })
+    .toArray();
+  const names = Object.fromEntries(found.map((u) => [String(u._id), u.username]));
+  comments.forEach((c) => {
+    c.username = names[String(c.userId)] || "unknown";
+  });
+  return comments;
+}
+
+// Utilisé par le fil d'actualité et par le mur d'un profil
+// Les likes et les commentaires sont dans leurs propres collections ("likes" et "comments") :
+// le post ne garde que les compteurs (likesCount, commentsCount).
+async function getPosts(match, me, page) {
+  const rows = await posts
+    .aggregate([
+      { $match: match },
+      { $sort: { createdAt: -1, _id: -1 } },
+      { $skip: (page - 1) * PAGE_SIZE },
+      { $limit: PAGE_SIZE + 1 }, // +1 pour savoir s'il existe une page suivante
+      {
+        $lookup: {
+          from: "users",
+          localField: "authorId",
+          foreignField: "_id",
+          as: "author",
+        },
+      },
+      { $unwind: "$author" },
+      {
+        $project: {
+          content: 1,
+          tags: 1,
+          createdAt: 1,
+          media: 1,
+          likesCount: { $ifNull: ["$likesCount", 0] },
+          commentsCount: { $ifNull: ["$commentsCount", 0] },
+          canDelete: { $eq: ["$authorId", me._id] },
+          "author._id": 1,
+          "author.username": 1,
+        },
+      },
+    ])
+    .toArray();
+
+  const hasMore = rows.length > PAGE_SIZE;
+  const items = rows.slice(0, PAGE_SIZE);
+  const ids = items.map((p) => p._id);
+
+  // Quels posts ai-je aimés ? Une seule requête sur la collection likes (index postId + userId)
+  const mine = await likes.find({ userId: me._id, postId: { $in: ids } }, { projection: { postId: 1 } }).toArray();
+  const likedSet = new Set(mine.map((l) => String(l.postId)));
+
+  // Les 3 derniers commentaires de chaque post (collection comments, index postId + createdAt)
+  const lastComments = await Promise.all(
+    ids.map((id) => comments.find({ postId: id }).sort({ createdAt: -1 }).limit(3).toArray())
+  );
+  items.forEach((p, i) => {
+    p.liked = likedSet.has(String(p._id));
+    p.comments = lastComments[i].reverse();
+  });
+  await addUsernames(items.flatMap((p) => p.comments));
+  return { items, hasMore };
+}
+
+// =====================================================================
+// 2. Mots de passe : on ne stocke JAMAIS le mot de passe, seulement son hash
+//    scrypt = fonction de hachage lente, faite pour les mots de passe.
+//    Le "sel" (salt) aléatoire rend deux hash différents pour le même mot de passe.
+// =====================================================================
+const scrypt = (password, salt) =>
+  new Promise((resolve, reject) =>
+    crypto.scrypt(password, salt, 64, (err, key) => (err ? reject(err) : resolve(key)))
+  );
+
+async function hashPassword(password) {
+  const salt = crypto.randomBytes(16);
+  const key = await scrypt(password, salt);
+  return "scrypt$" + salt.toString("hex") + "$" + key.toString("hex");
+}
+
+async function verifyPassword(password, stored) {
+  const [alg, saltHex, keyHex] = String(stored || "").split("$");
+  if (alg !== "scrypt" || !saltHex || !keyHex) return false;
+  const expected = Buffer.from(keyHex, "hex");
+  const key = await scrypt(password, Buffer.from(saltHex, "hex"));
+  // timingSafeEqual : comparaison en temps constant (évite de deviner le hash par le temps de réponse)
+  return key.length === expected.length && crypto.timingSafeEqual(key, expected);
+}
+
+// =====================================================================
+// 3. Sessions : après la connexion, le navigateur reçoit un jeton aléatoire
+//    dans un cookie. MongoDB garde le HASH du jeton (comme pour un mot de passe).
+//    Un index TTL supprime automatiquement les sessions expirées.
+// =====================================================================
+const sha256 = (s) => crypto.createHash("sha256").update(s).digest("hex");
+
+function parseCookies(header) {
+  const out = {};
+  String(header || "")
+    .split(";")
+    .forEach((part) => {
+      const i = part.indexOf("=");
+      if (i > 0) out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+    });
+  return out;
+}
+
+// HttpOnly : le JavaScript de la page ne peut pas lire le cookie (protège contre le vol par XSS)
+// SameSite=Lax : le cookie n'est pas envoyé par les requêtes POST venant d'un autre site (protège contre le CSRF)
+// En production avec HTTPS, il faudrait ajouter "; Secure"
+const cookieFlags = "; HttpOnly; SameSite=Lax; Path=/" + (COOKIE_SECURE ? "; Secure" : "");
+
+async function startSession(res, userId) {
+  const token = crypto.randomBytes(32).toString("hex");
+  await sessions.insertOne({
+    tokenHash: sha256(token),
+    userId,
+    createdAt: new Date(),
+    expiresAt: new Date(Date.now() + SESSION_MS),
+  });
+  res.setHeader(
+    "Set-Cookie",
+    "sid=" + token + cookieFlags + "; Max-Age=" + Math.floor(SESSION_MS / 1000)
+  );
+}
+
+async function endSession(req, res) {
+  const token = parseCookies(req.headers.cookie).sid;
+  if (token) await sessions.deleteOne({ tokenHash: sha256(token) });
+  res.setHeader("Set-Cookie", "sid=" + cookieFlags + "; Max-Age=0");
+}
+
+// Middleware : retrouve l'utilisateur à partir du cookie. Le serveur ne fait JAMAIS
+// confiance à un userId envoyé par le navigateur.
+const requireAuth = async (req, res, next) => {
+  try {
+    const token = parseCookies(req.headers.cookie).sid;
+    if (!token) return res.status(401).json({ error: "Not logged in" });
+    const s = await sessions.findOne({
+      tokenHash: sha256(token),
+      expiresAt: { $gt: new Date() },
+    });
+    if (!s) return res.status(401).json({ error: "Not logged in" });
+    const u = await users.findOne({ _id: s.userId });
+    if (!u) return res.status(401).json({ error: "Not logged in" });
+    req.user = u;
+    next();
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "Server error" });
+  }
+};
+
+// Limite les essais de connexion : 5 échecs maximum par 15 minutes (par IP et identifiant)
+const attempts = new Map();
+const MAX_ATTEMPTS = 5;
+const WINDOW_MS = 15 * 60 * 1000;
+function isLimited(key) {
+  const a = attempts.get(key);
+  if (!a) return false;
+  if (a.resetAt < Date.now()) {
+    attempts.delete(key);
+    return false;
+  }
+  return a.count >= MAX_ATTEMPTS;
+}
+function recordFailure(key) {
+  const a = attempts.get(key);
+  if (!a || a.resetAt < Date.now()) attempts.set(key, { count: 1, resetAt: Date.now() + WINDOW_MS });
+  else a.count += 1;
+}
+
+// =====================================================================
+// 4. Routes d'authentification (publiques)
+// =====================================================================
+app.get("/", (req, res) => res.sendFile(path.join(__dirname, "index.html")));
+
+app.post(
+  "/api/auth/register",
+  wrap(async (req, res) => {
+    const username = String(req.body.username || "").trim().toLowerCase();
+    const email = String(req.body.email || "").trim().toLowerCase();
+    const password = String(req.body.password || "");
+    const city = String(req.body.city || "").trim().slice(0, 50);
+    const bio = String(req.body.bio || "").trim().slice(0, 200);
+
+    // Toujours valider côté serveur : la validation du navigateur peut être contournée
+    if (!/^[a-z0-9_]{3,30}$/.test(username))
+      return res.status(400).json({ error: "Username: 3 to 30 characters (letters, digits, _)" });
+    if (email.length > 100 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+      return res.status(400).json({ error: "Invalid email address" });
+    if (password.length < 8 || password.length > 128)
+      return res.status(400).json({ error: "Password must have 8 to 128 characters" });
+
+    const doc = {
+      username,
+      email,
+      passwordHash: await hashPassword(password),
+      bio,
+      city,
+      createdAt: new Date(),
+      following: [],
+      followersCount: 0,
+    };
+    try {
+      const r = await users.insertOne(doc);
+      doc._id = r.insertedId;
+    } catch (e) {
+      // 11000 = violation d'un index unique (username ou email déjà pris)
+      if (e.code === 11000) {
+        const field = e.keyPattern && e.keyPattern.email ? "email" : "username";
+        return res.status(409).json({ error: "This " + field + " is already taken" });
+      }
+      throw e;
+    }
+    await startSession(res, doc._id); // on connecte directement le nouveau compte
+    res.status(201).json({ ...userView(doc, doc), email: doc.email });
+  })
+);
+
+app.post(
+  "/api/auth/login",
+  wrap(async (req, res) => {
+    const identifier = String(req.body.identifier || "").trim().toLowerCase();
+    const password = String(req.body.password || "");
+    if (!identifier || !password || password.length > 128)
+      return res.status(400).json({ error: "Username/email and password are required" });
+
+    const key = req.ip + "|" + identifier;
+    if (isLimited(key))
+      return res.status(429).json({ error: "Too many attempts. Try again in 15 minutes." });
+
+    const u = await users.findOne({ $or: [{ username: identifier }, { email: identifier }] });
+    // On calcule toujours un hash, même si l'utilisateur n'existe pas : même temps de réponse
+    const ok = await verifyPassword(password, u ? u.passwordHash : DUMMY_HASH);
+    if (!u || !ok) {
+      recordFailure(key);
+      // Même message dans les deux cas : on ne révèle pas si le compte existe
+      return res.status(401).json({ error: "Wrong username/email or password" });
+    }
+    attempts.delete(key);
+    await startSession(res, u._id);
+    res.json({ ...userView(u, u), email: u.email });
+  })
+);
+
+app.post(
+  "/api/auth/logout",
+  wrap(async (req, res) => {
+    await endSession(req, res);
+    res.json({ ok: true });
+  })
+);
+
+app.get("/api/auth/me", requireAuth, (req, res) =>
+  res.json({ ...userView(req.user, req.user), email: req.user.email })
+);
+
+// =====================================================================
+// 5. Toutes les routes ci-dessous exigent d'être connecté (req.user)
+// =====================================================================
+app.use("/api", requireAuth);
+
+// Lister / rechercher des utilisateurs : /api/users?q=texte
+app.get(
+  "/api/users",
+  wrap(async (req, res) => {
+    const q = String(req.query.q || "").trim().slice(0, 50);
+    const filter = q ? { username: { $regex: escapeRegex(q), $options: "i" } } : {};
+    const list = await users.find(filter).sort({ username: 1 }).limit(50).toArray();
+    res.json(list.map((u) => userView(u, req.user)));
+  })
+);
+
+// Profil
+app.get(
+  "/api/users/:id",
+  wrap(async (req, res) => {
+    const id = oid(req.params.id);
+    const u = id ? await users.findOne({ _id: id }) : null;
+    if (!u) return res.status(404).json({ error: "User not found" });
+    const postsCount = await posts.countDocuments({ authorId: u._id });
+    res.json({ ...userView(u, req.user), postsCount });
+  })
+);
+
+// Mur : posts d'un utilisateur
+app.get(
+  "/api/users/:id/posts",
+  wrap(async (req, res) => {
+    const id = oid(req.params.id);
+    if (!id) return res.status(400).json({ error: "Invalid id" });
+    res.json(await getPosts({ authorId: id }, req.user, pageNumber(req.query.page)));
+  })
+);
+
+// Suivre / ne plus suivre (bascule)
+app.post(
+  "/api/users/:id/follow",
+  wrap(async (req, res) => {
+    const target = oid(req.params.id);
+    const meId = req.user._id;
+    if (!target || target.equals(meId)) return res.status(400).json({ error: "Invalid request" });
+    const t0 = await users.findOne({ _id: target }, { projection: { _id: 1 } });
+    if (!t0) return res.status(404).json({ error: "User not found" });
+
+    const already = await users.findOne(
+      { _id: meId, following: target },
+      { projection: { _id: 1 } }
+    );
+    if (already) {
+      await users.updateOne({ _id: meId }, { $pull: { following: target } });
+      await users.updateOne({ _id: target }, { $inc: { followersCount: -1 } });
+    } else {
+      const r = await users.updateOne(
+        { _id: meId, following: { $ne: target } },
+        { $addToSet: { following: target } }
+      );
+      if (r.modifiedCount) await users.updateOne({ _id: target }, { $inc: { followersCount: 1 } });
+    }
+    const t = await users.findOne({ _id: target }, { projection: { followersCount: 1 } });
+    res.json({ isFollowing: !already, followersCount: t.followersCount || 0 });
+  })
+);
+
+// Suggestions : 5 personnes au hasard que je ne suis pas encore
+app.get(
+  "/api/suggestions",
+  wrap(async (req, res) => {
+    const exclude = [...(req.user.following || []), req.user._id];
+    const list = await users
+      .aggregate([{ $match: { _id: { $nin: exclude } } }, { $sample: { size: 5 } }])
+      .toArray();
+    res.json(list.map((u) => userView(u, req.user)));
+  })
+);
+
+// Fil d'actualité : posts des personnes suivies + les miens
+app.get(
+  "/api/feed",
+  wrap(async (req, res) => {
+    const authors = [...(req.user.following || []), req.user._id];
+    res.json(await getPosts({ authorId: { $in: authors } }, req.user, pageNumber(req.query.page)));
+  })
+);
+
+// Publier un post (l'auteur est toujours l'utilisateur connecté)
+// Un post peut contenir du texte, une photo/vidéo (mediaId), ou les deux.
+app.post(
+  "/api/posts",
+  wrap(async (req, res) => {
+    const content = String(req.body.content || "").trim().slice(0, 500);
+    const mediaId = req.body.mediaId ? String(req.body.mediaId) : null;
+    if (!content && !mediaId) return res.status(400).json({ error: "Write something or add a photo/video" });
+
+    const tags = String(req.body.tags || "")
+      .split(",")
+      .map((t) => t.trim().toLowerCase().replace(/^#/, ""))
+      .filter(Boolean)
+      .slice(0, 5);
+
+    const postId = new ObjectId();
+    let media = null;
+    if (mediaId) {
+      media = await claimMedia(mediaId, req.user._id, { type: "post", postId });
+      if (!media) return res.status(400).json({ error: "Invalid or already used media" });
+    }
+
+    const doc = {
+      _id: postId,
+      authorId: req.user._id,
+      content,
+      tags,
+      likesCount: 0,
+      commentsCount: 0,
+      createdAt: new Date(),
+    };
+    if (media) doc.media = media;
+    try {
+      await posts.insertOne(doc);
+    } catch (e) {
+      if (media) await releaseMedia(media.fileId);
+      if (dbValidationError(e, res)) return;
+      throw e;
+    }
+    res.status(201).json({ _id: postId });
+  })
+);
+
+// Supprimer mon post (le filtre authorId garantit qu'on ne supprime pas celui d'un autre)
+// Si le post contient une photo/vidéo, le fichier GridFS est supprimé aussi.
+app.delete(
+  "/api/posts/:id",
+  wrap(async (req, res) => {
+    const postId = oid(req.params.id);
+    if (!postId) return res.status(400).json({ error: "Invalid id" });
+    const removed = await posts.findOneAndDelete({ _id: postId, authorId: req.user._id });
+    if (!removed) return res.status(403).json({ error: "You can only delete your own posts" });
+    await likes.deleteMany({ postId });
+    await comments.deleteMany({ postId });
+    if (removed.media && removed.media.fileId) {
+      await bucket.delete(removed.media.fileId).catch((e) => console.error("GridFS delete:", e.message));
+    }
+    res.json({ ok: true });
+  })
+);
+
+// Aimer / ne plus aimer : un like = un document { postId, userId, createdAt } dans "likes".
+// L'index unique (postId, userId) empêche de liker deux fois le même post.
+app.post(
+  "/api/posts/:id/like",
+  wrap(async (req, res) => {
+    const postId = oid(req.params.id);
+    const userId = req.user._id;
+    if (!postId) return res.status(400).json({ error: "Invalid id" });
+    const exists = await posts.findOne({ _id: postId }, { projection: { _id: 1 } });
+    if (!exists) return res.status(404).json({ error: "Post not found" });
+
+    const had = await likes.findOne({ postId, userId }, { projection: { _id: 1 } });
+    let liked;
+    if (had) {
+      const r = await likes.deleteOne({ _id: had._id });
+      if (r.deletedCount) await posts.updateOne({ _id: postId }, { $inc: { likesCount: -1 } });
+      liked = false;
+    } else {
+      try {
+        await likes.insertOne({ postId, userId, createdAt: new Date() });
+        await posts.updateOne({ _id: postId }, { $inc: { likesCount: 1 } });
+      } catch (e) {
+        if (e.code !== 11000) throw e; // 11000 : déjà liké (double clic), on ignore
+      }
+      liked = true;
+    }
+    const p = await posts.findOne({ _id: postId }, { projection: { likesCount: 1 } });
+    res.json({ liked, likesCount: Math.max(0, p.likesCount || 0) });
+  })
+);
+
+// Tous les commentaires d'un post (collection "comments")
+app.get(
+  "/api/posts/:id/comments",
+  wrap(async (req, res) => {
+    const postId = oid(req.params.id);
+    if (!postId) return res.status(400).json({ error: "Invalid id" });
+    const p = await posts.findOne({ _id: postId }, { projection: { _id: 1 } });
+    if (!p) return res.status(404).json({ error: "Post not found" });
+    const list = await comments.find({ postId }).sort({ createdAt: 1 }).toArray();
+    await addUsernames(list);
+    res.json(list);
+  })
+);
+
+// Ajouter un commentaire : un document dans "comments" + compteur du post
+app.post(
+  "/api/posts/:id/comments",
+  wrap(async (req, res) => {
+    const postId = oid(req.params.id);
+    const text = String(req.body.text || "").trim().slice(0, 500);
+    if (!postId || !text) return res.status(400).json({ error: "Invalid comment" });
+    const p = await posts.findOne({ _id: postId }, { projection: { _id: 1 } });
+    if (!p) return res.status(404).json({ error: "Post not found" });
+
+    const comment = { _id: new ObjectId(), postId, userId: req.user._id, text, createdAt: new Date() };
+    try {
+      await comments.insertOne(comment);
+    } catch (e) {
+      if (dbValidationError(e, res)) return;
+      throw e;
+    }
+    await posts.updateOne({ _id: postId }, { $inc: { commentsCount: 1 } });
+    res.status(201).json({ ...comment, username: req.user.username });
+  })
+);
+
+// =====================================================================
+// 5b. Photos et vidéos : stockées dans MongoDB avec GridFS
+//     GridFS découpe un fichier en morceaux de 255 Ko :
+//       media.files  = une ligne par fichier (nom, taille, type, metadata)
+//       media.chunks = les morceaux binaires
+//     Le navigateur envoie d'abord le fichier (POST /api/media), reçoit un fileId,
+//     puis l'attache à un post ou à un message.
+// =====================================================================
+const MEDIA_TYPES = {
+  "image/jpeg": "image",
+  "image/png": "image",
+  "image/gif": "image",
+  "image/webp": "image",
+  "video/mp4": "video",
+  "video/webm": "video",
+};
+const MAX_IMAGE = 8 * 1024 * 1024;
+const MAX_VIDEO = 50 * 1024 * 1024;
+
+// Réponse claire quand le validateur MongoDB refuse un document (code 121)
+function dbValidationError(e, res) {
+  if (e && e.code === 121) {
+    res.status(500).json({ error: "Database rules are outdated. Stop the server and run: node setup-db.js" });
+    return true;
+  }
+  return false;
+}
+
+// "Réclame" un fichier envoyé : il doit m'appartenir et ne pas être déjà utilisé.
+// findOneAndUpdate est atomique : deux requêtes ne peuvent pas réclamer le même fichier.
+async function claimMedia(rawId, userId, attachedTo) {
+  const id = oid(rawId);
+  if (!id) return null;
+  const f = await mediaFiles.findOneAndUpdate(
+    { _id: id, "metadata.ownerId": userId, "metadata.attachedTo": null },
+    { $set: { "metadata.attachedTo": attachedTo } },
+    { returnDocument: "after" }
+  );
+  return f ? { fileId: f._id, kind: f.metadata.kind } : null;
+}
+
+async function releaseMedia(fileId) {
+  await bucket.delete(fileId).catch(() => {});
+}
+
+// Analyse l'en-tête "Range: bytes=0-1023" (les navigateurs l'utilisent pour lire/avancer dans une vidéo)
+function parseRange(header, size) {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(String(header || "").trim());
+  if (!m || (m[1] === "" && m[2] === "")) return null; // pas de Range : on envoie tout
+  let start, end;
+  if (m[1] === "") {
+    const n = parseInt(m[2], 10); // "bytes=-500" = les 500 derniers octets
+    if (!n) return "bad";
+    start = Math.max(0, size - n);
+    end = size - 1;
+  } else {
+    start = parseInt(m[1], 10);
+    end = m[2] === "" ? size - 1 : Math.min(parseInt(m[2], 10), size - 1);
+  }
+  if (start > end || start >= size) return "bad";
+  return { start, end };
+}
+
+// Envoi d'un fichier : le corps de la requête EST le fichier (pas de multipart, pas de librairie)
+app.post("/api/media", (req, res) => {
+  const type = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+  const kind = MEDIA_TYPES[type];
+  const fail = (code, error) => {
+    if (!res.headersSent) res.status(code).json({ error });
+    req.resume();
+  };
+  if (!kind) return fail(415, "Allowed: JPG, PNG, GIF, WEBP, MP4, WEBM");
+  const max = kind === "image" ? MAX_IMAGE : MAX_VIDEO;
+  const declared = parseInt(req.headers["content-length"], 10);
+  if (declared > max) return fail(413, "File too large (max " + max / 1024 / 1024 + " MB for " + kind + "s)");
+
+  const name = String(req.query.name || "file").replace(/[^\w.\- ]/g, "_").slice(0, 100);
+  const up = bucket.openUploadStream(name, {
+    contentType: type,
+    metadata: { ownerId: req.user._id, kind, attachedTo: null },
+  });
+  let size = 0;
+  let stopped = false;
+  const stop = (code, error) => {
+    if (stopped) return;
+    stopped = true;
+    req.unpipe(up);
+    up.abort().catch(() => {});
+    fail(code, error);
+  };
+  req.on("data", (c) => {
+    size += c.length;
+    if (size > max) stop(413, "File too large (max " + max / 1024 / 1024 + " MB for " + kind + "s)");
+  });
+  req.on("close", () => {
+    if (!req.complete) stop(400, "Upload interrupted");
+  });
+  up.on("error", (e) => {
+    console.error("GridFS upload:", e.message);
+    stop(500, "Server error");
+  });
+  up.on("finish", () => {
+    if (stopped) return;
+    res.status(201).json({ fileId: up.id, kind });
+  });
+  req.pipe(up);
+});
+
+// Lecture d'un fichier (avec Range pour les vidéos). Contrôle d'accès :
+//  - le propriétaire, ou
+//  - tout utilisateur connecté si le fichier est dans un post, ou
+//  - les deux participants si le fichier est dans un message privé.
+app.get(
+  "/api/media/:id",
+  wrap(async (req, res) => {
+    const id = oid(req.params.id);
+    const f = id ? await mediaFiles.findOne({ _id: id }) : null;
+    if (!f) return res.status(404).json({ error: "Not found" });
+    const meta = f.metadata || {};
+    const att = meta.attachedTo;
+    const mine = meta.ownerId && meta.ownerId.equals(req.user._id);
+    const inPost = att && att.type === "post";
+    const inMsg = att && att.type === "message" && (att.users || []).some((u) => u.equals(req.user._id));
+    if (!mine && !inPost && !inMsg) return res.status(403).json({ error: "Forbidden" });
+
+    const size = f.length;
+    res.setHeader("Content-Type", f.contentType || "application/octet-stream");
+    res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("Cache-Control", "private, max-age=3600");
+    if (size === 0) return res.status(200).end();
+
+    const range = parseRange(req.headers.range, size);
+    if (range === "bad") {
+      res.setHeader("Content-Range", "bytes */" + size);
+      return res.status(416).end();
+    }
+    let stream;
+    if (range) {
+      res.status(206);
+      res.setHeader("Content-Range", "bytes " + range.start + "-" + range.end + "/" + size);
+      res.setHeader("Content-Length", range.end - range.start + 1);
+      stream = bucket.openDownloadStream(f._id, { start: range.start, end: range.end + 1 });
+    } else {
+      res.setHeader("Content-Length", size);
+      stream = bucket.openDownloadStream(f._id);
+    }
+    stream.on("error", () => res.destroy());
+    stream.pipe(res);
+  })
+);
+
+// =====================================================================
+// 5c. Messagerie privée entre deux utilisateurs
+//     Un message = un document dans "messages".
+//     conversationKey = les deux ids triés ("idA_idB") : même clé dans les deux sens,
+//     donc une seule requête indexée pour charger toute une conversation.
+// =====================================================================
+const conversationKey = (a, b) => [String(a), String(b)].sort().join("_");
+
+const messageView = (m, me) => ({
+  _id: m._id,
+  fromMe: m.senderId.equals(me._id),
+  text: m.text,
+  media: m.media || null,
+  createdAt: m.createdAt,
+  readAt: m.readAt || null,
+});
+
+// Liste des conversations : dernier message + nombre de non-lus, par interlocuteur
+app.get(
+  "/api/conversations",
+  wrap(async (req, res) => {
+    const me = req.user._id;
+    const rows = await messages
+      .aggregate([
+        { $match: { $or: [{ senderId: me }, { recipientId: me }] } },
+        { $sort: { createdAt: -1, _id: -1 } },
+        {
+          $group: {
+            _id: "$conversationKey",
+            last: { $first: "$$ROOT" },
+            unread: {
+              $sum: {
+                $cond: [{ $and: [{ $eq: ["$recipientId", me] }, { $eq: ["$readAt", null] }] }, 1, 0],
+              },
+            },
+          },
+        },
+        { $sort: { "last.createdAt": -1 } },
+        { $limit: 50 },
+        {
+          $addFields: {
+            otherId: { $cond: [{ $eq: ["$last.senderId", me] }, "$last.recipientId", "$last.senderId"] },
+          },
+        },
+        { $lookup: { from: "users", localField: "otherId", foreignField: "_id", as: "other" } },
+        { $unwind: "$other" },
+        {
+          $project: {
+            unread: 1,
+            "other._id": 1,
+            "other.username": 1,
+            last: {
+              text: "$last.text",
+              mediaKind: "$last.media.kind",
+              fromMe: { $eq: ["$last.senderId", me] },
+              createdAt: "$last.createdAt",
+            },
+          },
+        },
+      ])
+      .toArray();
+    res.json(rows);
+  })
+);
+
+// Nombre total de messages non lus (pour la pastille du menu). Déclaré AVANT "/:userId".
+app.get(
+  "/api/messages/unread",
+  wrap(async (req, res) => {
+    const count = await messages.countDocuments({ recipientId: req.user._id, readAt: null });
+    res.json({ count });
+  })
+);
+
+// Conversation avec un utilisateur. ?after=<date ISO> ne renvoie que les nouveaux messages.
+// Ouvrir la conversation marque comme lus les messages reçus.
+app.get(
+  "/api/messages/:userId",
+  wrap(async (req, res) => {
+    const otherId = oid(req.params.userId);
+    if (!otherId) return res.status(400).json({ error: "Invalid id" });
+    const other = await users.findOne({ _id: otherId }, { projection: { username: 1 } });
+    if (!other) return res.status(404).json({ error: "User not found" });
+
+    const key = conversationKey(req.user._id, otherId);
+    const filter = { conversationKey: key };
+    const after = req.query.after ? new Date(String(req.query.after)) : null;
+    let list;
+    if (after && !isNaN(after)) {
+      filter.createdAt = { $gte: after };
+      list = await messages.find(filter).sort({ createdAt: 1, _id: 1 }).limit(100).toArray();
+    } else {
+      list = await messages.find(filter).sort({ createdAt: -1, _id: -1 }).limit(50).toArray();
+      list.reverse();
+    }
+    await messages.updateMany(
+      { conversationKey: key, recipientId: req.user._id, readAt: null },
+      { $set: { readAt: new Date() } }
+    );
+    res.json({ other, messages: list.map((m) => messageView(m, req.user)) });
+  })
+);
+
+// Envoyer un message (texte et/ou une photo/vidéo déjà envoyée via /api/media)
+app.post(
+  "/api/messages",
+  wrap(async (req, res) => {
+    const to = oid(req.body.to);
+    const text = String(req.body.text || "").trim().slice(0, 1000);
+    const mediaId = req.body.mediaId ? String(req.body.mediaId) : null;
+    if (!to || to.equals(req.user._id)) return res.status(400).json({ error: "Invalid recipient" });
+    if (!text && !mediaId) return res.status(400).json({ error: "Write something or add a photo/video" });
+    const target = await users.findOne({ _id: to }, { projection: { _id: 1 } });
+    if (!target) return res.status(404).json({ error: "User not found" });
+
+    let media = null;
+    if (mediaId) {
+      media = await claimMedia(mediaId, req.user._id, { type: "message", users: [req.user._id, to] });
+      if (!media) return res.status(400).json({ error: "Invalid or already used media" });
+    }
+    const doc = {
+      conversationKey: conversationKey(req.user._id, to),
+      senderId: req.user._id,
+      recipientId: to,
+      text,
+      media,
+      createdAt: new Date(),
+      readAt: null,
+    };
+    try {
+      await messages.insertOne(doc);
+    } catch (e) {
+      if (media) await releaseMedia(media.fileId);
+      if (dbValidationError(e, res)) return;
+      throw e;
+    }
+    res.status(201).json(messageView(doc, req.user));
+  })
+);
+
+// =====================================================================
+// 6. Démarrage
+// =====================================================================
+async function main() {
+  await client.connect();
+  const db = client.db(DB_NAME);
+  users = db.collection("users");
+  posts = db.collection("posts");
+  sessions = db.collection("sessions");
+  messages = db.collection("messages");
+  likes = db.collection("likes");
+  comments = db.collection("comments");
+  mediaFiles = db.collection("media.files");
+  bucket = new GridFSBucket(db, { bucketName: "media" });
+
+  await users.createIndex({ username: 1 }, { unique: true });
+  await users.createIndex({ email: 1 }, { unique: true });
+  await sessions.createIndex({ tokenHash: 1 }, { unique: true });
+  await sessions.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }); // index TTL
+  await likes.createIndex({ postId: 1, userId: 1 }, { unique: true });
+  await likes.createIndex({ userId: 1 });
+  await comments.createIndex({ postId: 1, createdAt: 1 });
+  await comments.createIndex({ userId: 1 });
+  await messages.createIndex({ conversationKey: 1, createdAt: -1 });
+  await messages.createIndex({ recipientId: 1, readAt: 1 });
+  await messages.createIndex({ senderId: 1, createdAt: -1 });
+
+  // Ménage : fichiers envoyés mais jamais attachés (plus d'1 jour) = orphelins, on les supprime
+  try {
+    const old = await mediaFiles
+      .find({ "metadata.attachedTo": null, uploadDate: { $lt: new Date(Date.now() - 24 * 3600 * 1000) } })
+      .toArray();
+    for (const f of old) await bucket.delete(f._id).catch(() => {});
+    if (old.length) console.log("Removed " + old.length + " orphan upload(s)");
+  } catch (e) {
+    console.error("Orphan cleanup skipped:", e.message);
+  }
+
+  DUMMY_HASH = await hashPassword(crypto.randomBytes(16).toString("hex"));
+
+  app.listen(PORT, () => console.log("minibook running on http://localhost:" + PORT));
+}
+
+main().catch((e) => {
+  console.error("Cannot connect to MongoDB:", e.message);
+  process.exit(1);
+});

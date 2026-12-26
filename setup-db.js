@@ -1,0 +1,136 @@
+// À lancer UNE FOIS (et à chaque fois que vous voulez remettre les règles à jour) :
+//   node setup-db.js
+// Met à jour les règles de validation ($jsonSchema), crée la collection "messages" et les index.
+const { MongoClient } = require("mongodb");
+const { URI, DB_NAME } = require("./config");
+
+const usersValidator = {
+  $jsonSchema: {
+    bsonType: "object",
+    required: ["username", "email", "createdAt"],
+    properties: {
+      username: { bsonType: "string", minLength: 3, maxLength: 30 },
+      email: { bsonType: "string", maxLength: 100 },
+      passwordHash: { bsonType: "string" },
+      bio: { bsonType: "string", maxLength: 200 },
+      city: { bsonType: "string", maxLength: 50 },
+      createdAt: { bsonType: "date" },
+      following: { bsonType: "array", items: { bsonType: "objectId" } },
+      followersCount: { bsonType: ["int", "long", "double"], minimum: 0 },
+    },
+  },
+};
+
+const mediaSchema = {
+  bsonType: "object",
+  required: ["fileId", "kind"],
+  properties: {
+    fileId: { bsonType: "objectId" },
+    kind: { enum: ["image", "video"] },
+  },
+};
+
+const postsValidator = {
+  $jsonSchema: {
+    bsonType: "object",
+    required: ["authorId", "content", "createdAt"],
+    properties: {
+      authorId: { bsonType: "objectId" },
+      content: { bsonType: "string", maxLength: 500 }, // peut être vide si le post contient une photo/vidéo
+      tags: { bsonType: "array", items: { bsonType: "string" } },
+      likesCount: { bsonType: ["int", "long", "double"], minimum: 0 },
+      commentsCount: { bsonType: ["int", "long", "double"], minimum: 0 },
+      media: mediaSchema,
+      createdAt: { bsonType: "date" },
+    },
+  },
+};
+
+const likesValidator = {
+  $jsonSchema: {
+    bsonType: "object",
+    required: ["postId", "userId", "createdAt"],
+    properties: {
+      postId: { bsonType: "objectId" },
+      userId: { bsonType: "objectId" },
+      createdAt: { bsonType: "date" },
+    },
+  },
+};
+
+const commentsValidator = {
+  $jsonSchema: {
+    bsonType: "object",
+    required: ["postId", "userId", "text", "createdAt"],
+    properties: {
+      postId: { bsonType: "objectId" },
+      userId: { bsonType: "objectId" },
+      text: { bsonType: "string", minLength: 1, maxLength: 500 },
+      createdAt: { bsonType: "date" },
+    },
+  },
+};
+
+const messagesValidator = {
+  $jsonSchema: {
+    bsonType: "object",
+    required: ["conversationKey", "senderId", "recipientId", "text", "createdAt"],
+    properties: {
+      conversationKey: { bsonType: "string" },
+      senderId: { bsonType: "objectId" },
+      recipientId: { bsonType: "objectId" },
+      text: { bsonType: "string", maxLength: 1000 },
+      media: { oneOf: [{ bsonType: "null" }, mediaSchema] },
+      createdAt: { bsonType: "date" },
+      readAt: { bsonType: ["date", "null"] },
+    },
+  },
+};
+
+(async () => {
+  const client = new MongoClient(URI);
+  await client.connect();
+  const db = client.db(DB_NAME);
+  const existing = (await db.listCollections().toArray()).map((c) => c.name);
+
+  for (const c of ["users", "posts"]) if (!existing.includes(c)) await db.createCollection(c);
+  await db.command({ collMod: "users", validator: usersValidator, validationLevel: "moderate" });
+  console.log("users: validator updated (passwordHash allowed)");
+  await db.command({ collMod: "posts", validator: postsValidator, validationLevel: "moderate" });
+  console.log("posts: validator updated (empty content allowed when there is media, media field added)");
+
+  if (existing.includes("messages")) {
+    await db.command({ collMod: "messages", validator: messagesValidator });
+  } else {
+    await db.createCollection("messages", { validator: messagesValidator });
+  }
+  console.log("messages: collection ready with validator");
+
+  for (const [name, validator] of [["likes", likesValidator], ["comments", commentsValidator]]) {
+    if (existing.includes(name)) await db.command({ collMod: name, validator, validationLevel: "moderate" });
+    else await db.createCollection(name, { validator });
+    console.log(name + ": collection ready with validator");
+  }
+  await db.collection("likes").createIndex({ postId: 1, userId: 1 }, { unique: true });
+  await db.collection("likes").createIndex({ userId: 1 });
+  await db.collection("comments").createIndex({ postId: 1, createdAt: 1 });
+  await db.collection("comments").createIndex({ userId: 1 });
+  console.log("likes + comments: indexes ready");
+
+  const m = db.collection("messages");
+  await m.createIndex({ conversationKey: 1, createdAt: -1 });
+  await m.createIndex({ recipientId: 1, readAt: 1 });
+  await m.createIndex({ senderId: 1, createdAt: -1 });
+  console.log("messages: 3 indexes ready");
+
+  // GridFS crée media.files / media.chunks tout seul au premier envoi ; on prépare ses index
+  await db.collection("media.files").createIndex({ filename: 1, uploadDate: 1 });
+  await db.collection("media.chunks").createIndex({ files_id: 1, n: 1 }, { unique: true });
+  console.log("media (GridFS): indexes ready");
+
+  await client.close();
+  console.log("Done. You can start the server: npm start");
+})().catch((e) => {
+  console.error("setup-db failed:", e.message);
+  process.exit(1);
+});
