@@ -94,7 +94,16 @@
     .viewall { background: none; border: 0; color: #90949c; cursor: pointer; padding: 6px 0; }
     .viewall:hover { text-decoration: underline; }
     .comment { display: flex; gap: 8px; padding: 4px 0; font-size: 13px; }
-    .bubble { background: #f2f3f5; border-radius: 12px; padding: 6px 10px; word-wrap: break-word; }
+    .bubble { background: #f2f3f5; border-radius: 12px; padding: 6px 10px; overflow-wrap: anywhere; }
+    .comment-body { min-width: 0; }
+    .comment-tools { display: flex; gap: 10px; margin: 2px 6px 0; }
+    .comment-tools button { padding: 2px 0; border: 0; background: none; font-size: 12px; color: #365899; cursor: pointer; }
+    .comment-tools button:hover { text-decoration: underline; }
+    .comment-edit { margin: 8px 0; }
+    .comment-edit textarea { width: 100%; border: 1px solid #dddfe2; border-radius: 8px; padding: 8px; resize: vertical; }
+    .comment-edit .mini { flex-wrap: wrap; margin-top: 5px; }
+    .profile-edit textarea { resize: vertical; }
+    .profile-edit-actions { display: flex; flex-wrap: wrap; gap: 8px; }
     .cform { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
     .cform input { flex: 1; min-width: 0; border: 1px solid #dddfe2; border-radius: 14px; padding: 6px 12px; }
 
@@ -360,10 +369,52 @@
     }
 
     // ---------- posts ----------
-    function commentRow(c) {
-      return h("div", { className: "comment" },
-        avatar(c.username, 28),
-        h("div", { className: "bubble" }, profileLink(c.userId, c.username), " ", c.text));
+    function commentRow(c, onDeleted) {
+      const text = h("span", { textContent: c.text });
+      const edited = h("span", { className: "muted", textContent: " · edited", hidden: !c.editedAt });
+      const body = h("div", { className: "comment-body grow" },
+        h("div", { className: "bubble" }, profileLink(c.userId, c.username), " ", text, edited));
+      const row = h("div", { className: "comment" }, avatar(c.username, 28), body);
+      if (String(c.userId) !== String(state.me)) return row;
+
+      const url = "/api/posts/" + c.postId + "/comments/" + c._id;
+      const input = h("textarea", { value: c.text, maxLength: 500, rows: 2, required: true, ariaLabel: "Edit comment" });
+      const save = h("button", { className: "btn small", type: "submit", textContent: "Save" });
+      const cancel = h("button", { className: "btn small light", type: "button", textContent: "Cancel" });
+      const form = h("form", { className: "comment-edit", hidden: true }, input,
+        h("div", { className: "mini" }, save, cancel));
+      const edit = h("button", { type: "button", textContent: "Edit" });
+      const remove = h("button", { type: "button", textContent: "Delete" });
+      edit.addEventListener("click", () => { form.hidden = false; input.value = c.text; input.focus(); });
+      cancel.addEventListener("click", () => { form.hidden = true; });
+      form.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const value = input.value.trim();
+        if (!value) return showError(new Error("Write a comment before saving."));
+        save.disabled = true;
+        remove.disabled = true;
+        try {
+          const updated = await api(url, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: value }) });
+          c.text = updated.text;
+          c.editedAt = updated.editedAt;
+          text.textContent = updated.text;
+          edited.hidden = false;
+          form.hidden = true;
+        } catch (e) { showError(e); }
+        finally { save.disabled = false; remove.disabled = false; }
+      });
+      remove.addEventListener("click", async () => {
+        if (!confirm("Delete this comment?")) return;
+        remove.disabled = true;
+        save.disabled = true;
+        try {
+          const result = await api(url, { method: "DELETE" });
+          row.remove();
+          onDeleted(result.commentsCount);
+        } catch (e) { showError(e); remove.disabled = false; save.disabled = false; }
+      });
+      body.append(h("div", { className: "comment-tools" }, edit, remove), form);
+      return row;
     }
 
     function renderPost(p, onDeleted) {
@@ -388,15 +439,26 @@
       });
 
       const list = h("div");
-      const showComments = (arr) => list.replaceChildren(...arr.map(commentRow));
+      let viewAll = null;
+      const setCommentCount = (count) => {
+        p.commentsCount = count;
+        paint();
+        if (viewAll && viewAll.isConnected) {
+          if (p.commentsCount <= list.children.length) viewAll.remove();
+          else viewAll.textContent = "View all " + p.commentsCount + " comments";
+        }
+      };
+      const makeCommentRow = (c) => commentRow(c, setCommentCount);
+      const showComments = (arr) => list.replaceChildren(...arr.map(makeCommentRow));
       showComments(p.comments);
 
-      let viewAll = null;
       if (p.commentsCount > p.comments.length) {
         viewAll = h("button", { className: "viewall", textContent: "View all " + p.commentsCount + " comments" });
         viewAll.addEventListener("click", async () => {
           try {
-            showComments(await api("/api/posts/" + p._id + "/comments"));
+            const all = await api("/api/posts/" + p._id + "/comments");
+            showComments(all);
+            setCommentCount(all.length);
             viewAll.remove();
           } catch (e) { showError(e); }
         });
@@ -410,9 +472,8 @@
         if (!text) return;
         try {
           const c = await send("/api/posts/" + p._id + "/comments", { text });
-          list.append(commentRow(c));
-          p.commentsCount += 1;
-          paint();
+          list.append(makeCommentRow(c));
+          setCommentCount(p.commentsCount + 1);
           input.value = "";
         } catch (e) { showError(e); }
       });
@@ -605,10 +666,38 @@
       }
     }
 
+    // Editing the city and biography of the connected user's profile.
+    function profileEditor(u) {
+      const city = h("input", { value: u.city || "", maxLength: 50, placeholder: "City" });
+      const bio = h("textarea", { value: u.bio || "", maxLength: 200, rows: 3, placeholder: "Tell us about yourself" });
+      const save = h("button", { className: "btn", type: "submit", textContent: "Save changes" });
+      const cancel = h("button", { className: "btn light", type: "button", textContent: "Cancel" });
+      const form = h("form", { className: "card profile-edit", hidden: true },
+        h("h3", { textContent: "Edit profile" }),
+        h("label", { className: "field" }, h("span", { textContent: "City" }), city),
+        h("label", { className: "field" }, h("span", { textContent: "Bio" }), bio),
+        h("div", { className: "profile-edit-actions" }, save, cancel));
+      cancel.addEventListener("click", () => { form.hidden = true; });
+      form.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        save.disabled = true;
+        try {
+          const updated = await api("/api/users/me/profile", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ city: city.value, bio: bio.value }) });
+          if (!form.isConnected || !state.meUser || String(state.me) !== String(u._id)) return;
+          state.meUser = { ...state.meUser, ...updated };
+          await route();
+        } catch (e) { showError(e); }
+        finally { save.disabled = false; }
+      });
+      return { el: form, open: () => { city.value = u.city || ""; bio.value = u.bio || ""; form.hidden = false; city.focus(); } };
+    }
+
     async function pageProfile(main, id) {
       const u = await api("/api/users/" + id);
       const followersEl = h("b", { textContent: u.followersCount });
       const fb = followButton(u, () => { followersEl.textContent = u.followersCount; });
+      const editor = u.isMe ? profileEditor(u) : null;
+      const editButton = editor ? h("button", { className: "btn light small", type: "button", textContent: "Edit profile", onclick: editor.open }) : null;
       const info = [u.city ? "📍 " + u.city : null, "Joined " + new Date(u.createdAt).toLocaleDateString()].filter(Boolean).join(" · ");
 
       main.append(h("div", { className: "card" },
@@ -616,13 +705,14 @@
         h("div", { className: "pavatar" }, avatar(u.username, 90)),
         h("div", { className: "phead" },
           h("div", {}, h("h2", { textContent: u.username }), h("div", { className: "muted", textContent: info }), h("p", { textContent: u.bio || "" })),
-          h("div", { className: "mini" }, fb, msgButton(u))),
+          h("div", { className: "mini" }, fb, msgButton(u), editButton)),
         h("div", { className: "counts" },
           h("span", {}, h("b", { textContent: u.postsCount }), " posts"),
           h("span", {}, followersEl, " followers"),
           h("span", {}, h("b", { textContent: u.followingCount }), " following"))));
 
       let wall;
+      if (editor) main.append(editor.el);
       if (u.isMe) main.append(composer(() => wall.reload()));
       wall = postList(
         (page) => "/api/users/" + id + "/posts?page=" + page,

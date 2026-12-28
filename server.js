@@ -333,6 +333,28 @@ app.get(
   })
 );
 
+// Modifier son propre profil. L'identifiant provient de la session authentifiée.
+app.patch(
+  "/api/users/me/profile",
+  wrap(async (req, res) => {
+    const body = req.body || {};
+    const changes = {};
+    for (const [field, maxLength] of Object.entries({ city: 50, bio: 200 })) {
+      if (!Object.prototype.hasOwnProperty.call(body, field)) continue;
+      if (typeof body[field] !== "string" || body[field].trim().length > maxLength) {
+        return res.status(400).json({ error: field + " must be a string of at most " + maxLength + " characters" });
+      }
+      changes[field] = body[field].trim();
+    }
+    if (!Object.keys(changes).length) return res.status(400).json({ error: "No editable profile fields supplied" });
+    const updated = await users.findOneAndUpdate(
+      { _id: req.user._id }, { $set: changes }, { returnDocument: "after" }
+    );
+    if (!updated) return res.status(404).json({ error: "User not found" });
+    res.json(userView(updated, updated));
+  })
+);
+
 // Profil
 app.get(
   "/api/users/:id",
@@ -661,6 +683,42 @@ app.post(
     }
     await posts.updateOne({ _id: postId }, { $inc: { commentsCount: 1 } });
     res.status(201).json({ ...comment, username: req.user.username });
+  })
+);
+
+// Modifier un commentaire : seul son auteur peut effectuer l'opération.
+app.patch(
+  "/api/posts/:postId/comments/:commentId",
+  wrap(async (req, res) => {
+    const postId = oid(req.params.postId);
+    const commentId = oid(req.params.commentId);
+    const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+    if (!postId || !commentId || !text || text.length > 500) {
+      return res.status(400).json({ error: "Invalid comment: enter 1 to 500 characters" });
+    }
+    const updated = await comments.findOneAndUpdate(
+      { _id: commentId, postId, userId: req.user._id },
+      { $set: { text, editedAt: new Date() } },
+      { returnDocument: "after" }
+    );
+    if (!updated) return res.status(404).json({ error: "Comment not found or not yours" });
+    res.json({ ...updated, username: req.user.username });
+  })
+);
+
+// Supprimer un commentaire : le filtre garantit que l'auteur est le compte connecté.
+app.delete(
+  "/api/posts/:postId/comments/:commentId",
+  wrap(async (req, res) => {
+    const postId = oid(req.params.postId);
+    const commentId = oid(req.params.commentId);
+    if (!postId || !commentId) return res.status(400).json({ error: "Invalid comment id" });
+    const removed = await comments.findOneAndDelete({ _id: commentId, postId, userId: req.user._id });
+    if (!removed) return res.status(404).json({ error: "Comment not found or not yours" });
+    // Le compteur est décrémenté uniquement lorsqu'un document a réellement été supprimé.
+    await posts.updateOne({ _id: postId, commentsCount: { $gt: 0 } }, { $inc: { commentsCount: -1 } });
+    const post = await posts.findOne({ _id: postId }, { projection: { commentsCount: 1 } });
+    res.json({ ok: true, commentsCount: Math.max(0, post?.commentsCount || 0) });
   })
 );
 

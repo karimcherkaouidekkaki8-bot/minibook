@@ -67,6 +67,7 @@ const commentsValidator = {
       userId: { bsonType: "objectId" },
       text: { bsonType: "string", minLength: 1, maxLength: 500 },
       createdAt: { bsonType: "date" },
+      editedAt: { bsonType: "date" },
     },
   },
 };

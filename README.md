@@ -82,11 +82,12 @@ Collections : `users`, `posts`, `likes`, `comments`, `messages`, `sessions`, `me
 - Validation `$jsonSchema`, index (dont TTL sur `sessions`, unique sur `likes`)
 - Explore : recherche paginée de publications par tag, hashtags cliquables et classement des plus populaires
 - Statistics : compteurs publics, publications par mois, auteurs les plus actifs et publications classées selon leurs interactions
+- Modification de la ville et de la biographie du profil connecté ; édition et suppression de ses propres commentaires
 
 **Reste à faire / idées**
 - Tests automatiques et vrais tests de charge
 - Compléter les mesures de performance avec des tests de charge reproductibles
-- Supprimer / modifier un commentaire, un message ; modifier le profil, photo de profil
+- Supprimer / modifier un message ; photo de profil
 - Temps réel avec WebSocket au lieu du polling ; notifications
 - Protection CSRF dédiée, vérification d'email, HTTPS (`COOKIE_SECURE=true`)
 - Nettoyage des anciens fichiers médias orphelins plus fin, limites de débit sur les routes d'envoi
@@ -114,6 +115,16 @@ Test local du 28 décembre 2026 sur 65 publications, recherche du tag `mongodb` 
 | Temps mesuré | 2 ms | 10 ms |
 
 La réduction observée du nombre de documents examinés est de 83,1 %. Les temps sont variables sur un jeu de données aussi petit et ne démontrent pas une amélioration de la latence à eux seuls. La page Statistics utilise `$facet`, `$group`, `$dateToString`, `$lookup`, `$sort` et `$project`.
+
+## Modification du profil et des commentaires
+
+| Méthode et route | Rôle |
+|---|---|
+| `PATCH /api/users/me/profile` | Mise à jour de `city` et `bio` du compte connecté |
+| `PATCH /api/posts/:postId/comments/:commentId` | Mise à jour du texte et de `editedAt` d'un commentaire de son auteur |
+| `DELETE /api/posts/:postId/comments/:commentId` | Suppression de son propre commentaire et décrément du compteur de la publication |
+
+Les opérations utilisent `$set`, `findOneAndUpdate`, `findOneAndDelete` et `$inc`. Pour les commentaires, le filtre inclut l'identifiant de la publication, du commentaire et de l'utilisateur connecté, ce qui empêche de modifier ou de supprimer le commentaire d'un autre compte. Le champ optionnel `editedAt` est un BSON Date et figure dans le validateur de `comments`. Exécuter `npm run setup-db` après la mise à jour pour actualiser les validateurs.
 
 ## Travailler à plusieurs avec Git
 
