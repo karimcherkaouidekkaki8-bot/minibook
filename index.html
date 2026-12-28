@@ -32,7 +32,11 @@
     .grow { flex: 1; min-width: 0; }
     .name { font-weight: 600; color: #365899; }
 
-    .avatar { display: inline-block; border-radius: 3px; color: #fff; text-align: center; font-weight: 600; flex: none; }
+    .avatar { display: inline-block; position: relative; overflow: hidden; border-radius: 3px; color: #fff; text-align: center; font-weight: 600; flex: none; }
+    .avatar img { display: block; position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    .profile-photo-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+    .profile-photo-controls .muted { flex-basis: 100%; }
+    .profile-photo-controls button:disabled { opacity: .65; cursor: wait; }
     .mini { display: flex; gap: 8px; align-items: center; }
     .nav a { display: block; padding: 7px 8px; border-radius: 3px; color: #4b4f56; }
     .nav a:hover { background: #f2f3f5; text-decoration: none; }
@@ -262,14 +266,21 @@
       return d + (d === 1 ? " day ago" : " days ago");
     }
 
-    function avatar(name, size = 40) {
+    function avatar(name, size = 40, fileId = null) {
+      name = name || "?";
       let hash = 0;
       for (const ch of name) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
-      return h("span", {
+      const el = h("span", {
         className: "avatar",
         textContent: name[0].toUpperCase(),
         style: "width:" + size + "px;height:" + size + "px;line-height:" + size + "px;font-size:" + Math.round(size * 0.45) + "px;background:hsl(" + (hash % 360) + " 45% 45%)",
       });
+      if (fileId) {
+        const img = h("img", { alt: "", src: "/api/media/" + encodeURIComponent(fileId), loading: "lazy" });
+        img.addEventListener("error", () => img.remove());
+        el.append(img);
+      }
+      return el;
     }
 
     const profileLink = (id, name, cls = "name") => h("a", { href: "#/profile/" + id, className: cls, textContent: name });
@@ -374,7 +385,7 @@
       const edited = h("span", { className: "muted", textContent: " · edited", hidden: !c.editedAt });
       const body = h("div", { className: "comment-body grow" },
         h("div", { className: "bubble" }, profileLink(c.userId, c.username), " ", text, edited));
-      const row = h("div", { className: "comment" }, avatar(c.username, 28), body);
+      const row = h("div", { className: "comment" }, avatar(c.username, 28, c.avatarFileId), body);
       if (String(c.userId) !== String(state.me)) return row;
 
       const url = "/api/posts/" + c.postId + "/comments/" + c._id;
@@ -465,7 +476,7 @@
       }
 
       const input = h("input", { placeholder: "Write a comment…", maxLength: 500 });
-      const form = h("form", { className: "cform" }, avatar(state.meUser.username, 28), input);
+      const form = h("form", { className: "cform" }, avatar(state.meUser.username, 28, state.meUser.avatarFileId), input);
       form.addEventListener("submit", async (ev) => {
         ev.preventDefault();
         const text = input.value.trim();
@@ -492,7 +503,7 @@
 
       return h("article", { className: "card" },
         h("div", { className: "post-head" },
-          avatar(p.author.username, 40),
+          avatar(p.author.username, 40, p.author.avatarFileId),
           h("div", {}, profileLink(p.author._id, p.author.username), h("div", { className: "time", textContent: timeAgo(p.createdAt) })),
           delBtn),
         p.content ? h("div", { className: "content", textContent: p.content }) : null,
@@ -635,10 +646,10 @@
           h("div", { className: "analytics-track", role: "img", ariaLabel: row.month + ": " + row.postsCount + " publications" },
             h("div", { className: "analytics-fill", style: "width:" + Math.min(100, 100 * row.postsCount / monthMax) + "%" }))));
         const authors = d.activeAuthors.map((u) => h("div", { className: "analytics-author" },
-          avatar(u.username, 32), h("div", { className: "grow" }, profileLink(u.authorId, u.username)),
+          avatar(u.username, 32, u.avatarFileId), h("div", { className: "grow" }, profileLink(u.authorId, u.username)),
           h("span", { className: "muted", textContent: u.postsCount + (u.postsCount === 1 ? " publication" : " publications") })));
         const top = d.topPosts.map((p) => h("div", { className: "analytics-post" },
-          h("div", { className: "mini" }, avatar(p.username, 28), profileLink(p.authorId, p.username)),
+          h("div", { className: "mini" }, avatar(p.username, 28, p.avatarFileId), profileLink(p.authorId, p.username)),
           h("p", { textContent: p.content || "Media publication" }),
           h("span", { className: "muted", textContent: p.likesCount + (p.likesCount === 1 ? " like" : " likes") + " · " + p.commentsCount + (p.commentsCount === 1 ? " comment" : " comments") + " · " + p.engagement + (p.engagement === 1 ? " interaction" : " interactions") })));
         const empty = (label) => h("p", { className: "muted", textContent: label });
@@ -692,6 +703,44 @@
       return { el: form, open: () => { city.value = u.city || ""; bio.value = u.bio || ""; form.hidden = false; city.focus(); } };
     }
 
+    function profilePhotoControls(u) {
+      const allowed = ["image/jpeg", "image/png", "image/webp"];
+      const input = h("input", { type: "file", accept: allowed.join(","), hidden: true });
+      const change = h("button", { type: "button", className: "btn light small", textContent: u.avatarFileId ? "Change photo" : "Add photo" });
+      const remove = h("button", { type: "button", className: "btn light small", textContent: "Remove photo", hidden: !u.avatarFileId });
+      const status = h("span", { className: "muted", textContent: "JPG, PNG or WEBP · up to 2 MB" });
+      const controls = h("div", { className: "profile-photo-controls" }, input, change, remove, status);
+      async function update(opts) {
+        change.disabled = true;
+        remove.disabled = true;
+        status.textContent = "Saving profile photo...";
+        try {
+          const result = await api("/api/users/me/avatar", opts);
+          if (state.meUser && String(state.me) === String(u._id)) {
+            state.meUser.avatarFileId = result.avatarFileId;
+            if (controls.isConnected) await route();
+          }
+        } catch (e) {
+          showError(e);
+          status.textContent = "JPG, PNG or WEBP · up to 2 MB";
+        } finally { change.disabled = false; remove.disabled = false; }
+      }
+      change.addEventListener("click", () => input.click());
+      input.addEventListener("change", async () => {
+        const file = input.files[0];
+        input.value = "";
+        if (!file) return;
+        if (!allowed.includes(file.type) || !file.size || file.size > 2 * 1024 * 1024) {
+          return showError(new Error("Choose a JPG, PNG or WEBP image of at most 2 MB."));
+        }
+        await update({ method: "PUT", headers: { "Content-Type": file.type }, body: file });
+      });
+      remove.addEventListener("click", async () => {
+        if (confirm("Remove your profile photo?")) await update({ method: "DELETE" });
+      });
+      return controls;
+    }
+
     async function pageProfile(main, id) {
       const u = await api("/api/users/" + id);
       const followersEl = h("b", { textContent: u.followersCount });
@@ -702,10 +751,11 @@
 
       main.append(h("div", { className: "card" },
         h("div", { className: "cover" }),
-        h("div", { className: "pavatar" }, avatar(u.username, 90)),
+        h("div", { className: "pavatar" }, avatar(u.username, 90, u.avatarFileId)),
         h("div", { className: "phead" },
           h("div", {}, h("h2", { textContent: u.username }), h("div", { className: "muted", textContent: info }), h("p", { textContent: u.bio || "" })),
           h("div", { className: "mini" }, fb, msgButton(u), editButton)),
+        u.isMe ? profilePhotoControls(u) : null,
         h("div", { className: "counts" },
           h("span", {}, h("b", { textContent: u.postsCount }), " posts"),
           h("span", {}, followersEl, " followers"),
@@ -728,7 +778,7 @@
         h("h3", { textContent: q ? 'People matching "' + q + '"' : "Everyone" }));
       if (!list.length) card.append(h("p", { className: "muted", textContent: "No one found." }));
       list.forEach((u) => card.append(h("div", { className: "prow" },
-        avatar(u.username, 44),
+        avatar(u.username, 44, u.avatarFileId),
         h("div", { className: "grow" },
           profileLink(u._id, u.username),
           h("div", { className: "muted", textContent: [u.city, u.followersCount + " followers"].filter(Boolean).join(" · ") }),
@@ -766,7 +816,7 @@
       const convRow = (r) => {
         const prev = r.last.text || (r.last.mediaKind === "video" ? "🎥 Video" : "📷 Photo");
         return h("a", { href: "#/messages/" + r.other._id, className: "conv" + (String(r.other._id) === String(otherId) ? " on" : "") },
-          avatar(r.other.username, 36),
+          avatar(r.other.username, 36, r.other.avatarFileId),
           h("div", { className: "grow" },
             h("div", { className: "name", textContent: r.other.username }),
             h("div", { className: "muted ellipsis", textContent: (r.last.fromMe ? "You: " : "") + prev })),
@@ -824,7 +874,7 @@
       });
 
       threadBox.append(
-        h("div", { className: "post-head" }, avatar(d.other.username, 36), profileLink(d.other._id, d.other.username)),
+        h("div", { className: "post-head" }, avatar(d.other.username, 36, d.other.avatarFileId), profileLink(d.other._id, d.other.username)),
         log, form);
       log.scrollTop = log.scrollHeight;
       refreshUnread();
@@ -853,7 +903,7 @@
       const u = state.meUser;
       const mine = "/profile/" + u._id;
       $("left").replaceChildren(
-        h("div", { className: "card" }, h("a", { href: "#" + mine, className: "mini" }, avatar(u.username, 36), h("span", { className: "name", textContent: u.username }))),
+        h("div", { className: "card" }, h("a", { href: "#" + mine, className: "mini" }, avatar(u.username, 36, u.avatarFileId), h("span", { className: "name", textContent: u.username }))),
         h("div", { className: "card nav" },
           navLink("#/", "Home", path === "/"),
           navLink("#/explore", "Explore", path === "/explore"),
@@ -871,7 +921,7 @@
           h("h3", { textContent: "People you may know" }),
           list.length
             ? list.map((u) => h("div", { className: "srow" },
-                avatar(u.username, 36),
+                avatar(u.username, 36, u.avatarFileId),
                 h("div", { className: "grow" }, profileLink(u._id, u.username), h("div", { className: "muted", textContent: u.city || "" })),
                 followButton(u, () => { loadSuggestions(); if (currentList) currentList.reload(); })))
             : h("p", { className: "muted", textContent: "You already follow everyone!" })));

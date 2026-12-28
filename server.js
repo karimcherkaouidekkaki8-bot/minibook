@@ -45,6 +45,7 @@ const userView = (u, me) => ({
   username: u.username,
   city: u.city,
   bio: u.bio,
+  avatarFileId: u.avatarFileId || null,
   createdAt: u.createdAt,
   followersCount: u.followersCount || 0,
   followingCount: (u.following || []).length,
@@ -59,11 +60,13 @@ async function addUsernames(comments) {
   );
   if (!ids.length) return comments;
   const found = await users
-    .find({ _id: { $in: ids } }, { projection: { username: 1 } })
+    .find({ _id: { $in: ids } }, { projection: { username: 1, avatarFileId: 1 } })
     .toArray();
-  const names = Object.fromEntries(found.map((u) => [String(u._id), u.username]));
+  const authors = Object.fromEntries(found.map((u) => [String(u._id), u]));
   comments.forEach((c) => {
-    c.username = names[String(c.userId)] || "unknown";
+    const author = authors[String(c.userId)];
+    c.username = author?.username || "unknown";
+    c.avatarFileId = author?.avatarFileId || null;
   });
   return comments;
 }
@@ -98,6 +101,7 @@ async function getPosts(match, me, page) {
           canDelete: { $eq: ["$authorId", me._id] },
           "author._id": 1,
           "author.username": 1,
+          "author.avatarFileId": 1,
         },
       },
     ])
@@ -527,7 +531,7 @@ app.get(
               { $unwind: "$author" },
               { $sort: { postsCount: -1, _id: 1 } },
               { $limit: 5 },
-              { $project: { _id: 0, authorId: "$_id", username: "$author.username", postsCount: 1 } }
+              { $project: { _id: 0, authorId: "$_id", username: "$author.username", avatarFileId: "$author.avatarFileId", postsCount: 1 } }
             ],
             topPosts: [
               { $addFields: {
@@ -538,7 +542,7 @@ app.get(
               { $sort: { engagement: -1, createdAt: -1, _id: -1 } },
               { $limit: 5 },
               { $project: {
-                _id: 0, authorId: 1, username: "$author.username", content: 1,
+                _id: 0, authorId: 1, username: "$author.username", avatarFileId: "$author.avatarFileId", content: 1,
                 likesCount: { $ifNull: ["$likesCount", 0] },
                 commentsCount: { $ifNull: ["$commentsCount", 0] }, engagement: 1
               } }
@@ -682,7 +686,7 @@ app.post(
       throw e;
     }
     await posts.updateOne({ _id: postId }, { $inc: { commentsCount: 1 } });
-    res.status(201).json({ ...comment, username: req.user.username });
+    res.status(201).json({ ...comment, username: req.user.username, avatarFileId: req.user.avatarFileId || null });
   })
 );
 
@@ -702,7 +706,7 @@ app.patch(
       { returnDocument: "after" }
     );
     if (!updated) return res.status(404).json({ error: "Comment not found or not yours" });
-    res.json({ ...updated, username: req.user.username });
+    res.json({ ...updated, username: req.user.username, avatarFileId: req.user.avatarFileId || null });
   })
 );
 
@@ -766,6 +770,99 @@ async function claimMedia(rawId, userId, attachedTo) {
 async function releaseMedia(fileId) {
   await bucket.delete(fileId).catch(() => {});
 }
+
+// Photos de profil : un fichier image dans GridFS, référencé par users.avatarFileId.
+// Limite plus stricte que les médias de publication ; pas de SVG ni de vidéo.
+const AVATAR_MAX = 2 * 1024 * 1024;
+const AVATAR_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const parseAvatar = express.raw({ type: () => true, limit: AVATAR_MAX });
+function avatarType(req) {
+  return String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+}
+function validAvatarSignature(data, type) {
+  if (!Buffer.isBuffer(data) || !data.length || data.length > AVATAR_MAX) return false;
+  if (type === "image/jpeg") return data.length >= 4 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
+  if (type === "image/png") return data.length >= 8 && data.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  if (type === "image/webp") return data.length >= 12 && data.toString("ascii", 0, 4) === "RIFF" && data.toString("ascii", 8, 12) === "WEBP";
+  return false;
+}
+function readAvatar(req, res, next) {
+  if (!AVATAR_TYPES.has(avatarType(req))) {
+    return res.status(415).json({ error: "Choose a JPG, PNG or WEBP image." });
+  }
+  parseAvatar(req, res, (err) => {
+    if (err) return res.status(err.status === 413 ? 413 : 400).json({ error: err.status === 413 ? "Profile photo too large (max 2 MB)." : "Invalid image upload." });
+    next();
+  });
+}
+async function deleteOldAvatar(fileId, userId) {
+  if (!fileId) return;
+  // Ne supprimer que les fichiers de profil créés pour ce compte.
+  const file = await mediaFiles.findOne({
+    _id: fileId, "metadata.ownerId": userId, "metadata.attachedTo.type": "profile"
+  });
+  if (file) await bucket.delete(file._id);
+}
+async function cleanupAvatar(fileId, userId) {
+  try { await deleteOldAvatar(fileId, userId); }
+  catch (e) { console.error("Profile photo cleanup:", e.message); }
+}
+
+app.put(
+  "/api/users/me/avatar",
+  readAvatar,
+  wrap(async (req, res) => {
+    const type = avatarType(req);
+    if (!validAvatarSignature(req.body, type)) return res.status(400).json({ error: "Invalid image file." });
+    const userId = req.user._id;
+    const stream = bucket.openUploadStream("avatar", {
+      contentType: type,
+      metadata: { ownerId: userId, kind: "image", attachedTo: { type: "profile", id: userId } }
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        stream.once("finish", resolve);
+        stream.once("error", reject);
+        stream.end(req.body);
+      });
+    } catch (e) {
+      await stream.abort().catch(() => {});
+      throw e;
+    }
+    let previous;
+    try {
+      // Retourne l'ancienne référence, même si deux remplacements arrivent en même temps.
+      previous = await users.findOneAndUpdate(
+        { _id: userId }, { $set: { avatarFileId: stream.id } }, { returnDocument: "before" }
+      );
+    } catch (e) {
+      // En cas d'erreur réseau ambiguë, ne pas effacer une image potentiellement référencée.
+      try {
+        const current = await users.findOne({ _id: userId, avatarFileId: stream.id });
+        if (!current) await cleanupAvatar(stream.id, userId);
+      } catch (_) { /* un nettoyage ultérieur pourra traiter ce fichier */ }
+      throw e;
+    }
+    if (!previous) {
+      await cleanupAvatar(stream.id, userId);
+      return res.status(404).json({ error: "User not found" });
+    }
+    await cleanupAvatar(previous.avatarFileId, userId);
+    res.json({ avatarFileId: stream.id });
+  })
+);
+
+app.delete(
+  "/api/users/me/avatar",
+  wrap(async (req, res) => {
+    const previous = await users.findOneAndUpdate(
+      { _id: req.user._id }, { $unset: { avatarFileId: "" } }, { returnDocument: "before" }
+    );
+    if (!previous) return res.status(404).json({ error: "User not found" });
+    await cleanupAvatar(previous.avatarFileId, req.user._id);
+    res.json({ avatarFileId: null });
+  })
+);
 
 // Analyse l'en-tête "Range: bytes=0-1023" (les navigateurs l'utilisent pour lire/avancer dans une vidéo)
 function parseRange(header, size) {
@@ -832,7 +929,7 @@ app.post("/api/media", (req, res) => {
 
 // Lecture d'un fichier (avec Range pour les vidéos). Contrôle d'accès :
 //  - le propriétaire, ou
-//  - tout utilisateur connecté si le fichier est dans un post, ou
+//  - tout utilisateur connecté si le fichier est dans un post ou est une photo de profil actuelle, ou
 //  - les deux participants si le fichier est dans un message privé.
 app.get(
   "/api/media/:id",
@@ -845,12 +942,15 @@ app.get(
     const mine = meta.ownerId && meta.ownerId.equals(req.user._id);
     const inPost = att && att.type === "post";
     const inMsg = att && att.type === "message" && (att.users || []).some((u) => u.equals(req.user._id));
-    if (!mine && !inPost && !inMsg) return res.status(403).json({ error: "Forbidden" });
+    const inProfile = att?.type === "profile" && meta.ownerId && await users.findOne(
+      { _id: meta.ownerId, avatarFileId: f._id }, { projection: { _id: 1 } }
+    );
+    if (!mine && !inPost && !inMsg && !inProfile) return res.status(403).json({ error: "Forbidden" });
 
     const size = f.length;
     res.setHeader("Content-Type", f.contentType || "application/octet-stream");
     res.setHeader("Accept-Ranges", "bytes");
-    res.setHeader("Cache-Control", "private, max-age=3600");
+    res.setHeader("Cache-Control", att?.type === "profile" ? "private, no-store" : "private, max-age=3600");
     if (size === 0) return res.status(200).end();
 
     const range = parseRange(req.headers.range, size);
@@ -924,6 +1024,7 @@ app.get(
             unread: 1,
             "other._id": 1,
             "other.username": 1,
+            "other.avatarFileId": 1,
             last: {
               text: "$last.text",
               mediaKind: "$last.media.kind",
@@ -954,7 +1055,7 @@ app.get(
   wrap(async (req, res) => {
     const otherId = oid(req.params.userId);
     if (!otherId) return res.status(400).json({ error: "Invalid id" });
-    const other = await users.findOne({ _id: otherId }, { projection: { username: 1 } });
+    const other = await users.findOne({ _id: otherId }, { projection: { username: 1, avatarFileId: 1 } });
     if (!other) return res.status(404).json({ error: "User not found" });
 
     const key = conversationKey(req.user._id, otherId);

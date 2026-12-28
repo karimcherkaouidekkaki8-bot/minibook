@@ -13,6 +13,7 @@ const usersValidator = {
       email: { bsonType: "string", maxLength: 100 },
       passwordHash: { bsonType: "string" },
       bio: { bsonType: "string", maxLength: 200 },
+      avatarFileId: { bsonType: "objectId" },
       city: { bsonType: "string", maxLength: 50 },
       createdAt: { bsonType: "date" },
       following: { bsonType: "array", items: { bsonType: "objectId" } },

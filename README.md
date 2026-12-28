@@ -83,11 +83,12 @@ Collections : `users`, `posts`, `likes`, `comments`, `messages`, `sessions`, `me
 - Explore : recherche paginée de publications par tag, hashtags cliquables et classement des plus populaires
 - Statistics : compteurs publics, publications par mois, auteurs les plus actifs et publications classées selon leurs interactions
 - Modification de la ville et de la biographie du profil connecté ; édition et suppression de ses propres commentaires
+- Photo de profil ajoutable, remplaçable et supprimable ; affichage des avatars dans les publications, commentaires, profils et messages
 
 **Reste à faire / idées**
 - Tests automatiques et vrais tests de charge
 - Compléter les mesures de performance avec des tests de charge reproductibles
-- Supprimer / modifier un message ; photo de profil
+- Supprimer / modifier un message
 - Temps réel avec WebSocket au lieu du polling ; notifications
 - Protection CSRF dédiée, vérification d'email, HTTPS (`COOKIE_SECURE=true`)
 - Nettoyage des anciens fichiers médias orphelins plus fin, limites de débit sur les routes d'envoi
@@ -125,6 +126,18 @@ La réduction observée du nombre de documents examinés est de 83,1 %. Les temp
 | `DELETE /api/posts/:postId/comments/:commentId` | Suppression de son propre commentaire et décrément du compteur de la publication |
 
 Les opérations utilisent `$set`, `findOneAndUpdate`, `findOneAndDelete` et `$inc`. Pour les commentaires, le filtre inclut l'identifiant de la publication, du commentaire et de l'utilisateur connecté, ce qui empêche de modifier ou de supprimer le commentaire d'un autre compte. Le champ optionnel `editedAt` est un BSON Date et figure dans le validateur de `comments`. Exécuter `npm run setup-db` après la mise à jour pour actualiser les validateurs.
+
+## Photo de profil avec GridFS
+
+Le document utilisateur contient le champ optionnel `avatarFileId` (ObjectId). Il référence un fichier dans `media.files` ; ses données binaires sont stockées dans `media.chunks`. Pas de fichier image dans Git ni de chaîne Base64 dans le document utilisateur.
+
+- `PUT /api/users/me/avatar` : envoi direct d'une image JPG, PNG ou WEBP (2 Mio maximum, format déclaré et signature vérifiés).
+- `DELETE /api/users/me/avatar` : retrait de la référence via `$unset`, puis suppression du fichier GridFS.
+- `GET /api/media/:id` : lecture de la photo actuelle par les utilisateurs connectés, sans modifier les règles des messages privés.
+- Le changement utilise `findOneAndUpdate` pour récupérer l'ancienne référence et supprimer l'ancien fichier ; le compte est identifié par sa session.
+- Les résultats API et les jointures `$lookup` exposent l'identifiant de la photo pour afficher un avatar cohérent. Sans photo (ou en cas d'erreur de chargement), l'initiale reste visible.
+
+Lancer `npm run setup-db` pour actualiser le validateur des utilisateurs. Le contrôle de signature ne remplace pas un décodage complet ou une analyse antivirus. Un nettoyage périodique des fichiers de profil orphelins après une interruption reste à améliorer.
 
 ## Travailler à plusieurs avec Git
 
