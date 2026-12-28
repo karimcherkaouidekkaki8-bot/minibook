@@ -144,6 +144,18 @@ Lancer `npm run setup-db` pour actualiser le validateur des utilisateurs. Le con
 
 Le thème visuel de MiniBook est indépendant de la base de données : variables CSS, mode clair/sombre et préférence dans `localStorage`. Sur petits écrans, la navigation conserve les six rubriques en bas de l'écran et la messagerie s'adapte à une colonne. Les photos PNG transparentes utilisent une surface opaque et masquent l'initiale après chargement réussi, avec un retour à l'initiale si l'image ne charge pas.
 
+## Tests d'intégration locaux
+
+Avec MongoDB local démarré et les dépendances installées, lancer :
+
+```bash
+npm test
+```
+
+Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée trois utilisateurs fictifs, exécute neuf groupes de tests API et MongoDB, puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
+
+Les vérifications couvrent l'authentification, le profil, les hashtags et leur pagination, les likes et commentaires, les agrégations statistiques, les photos GridFS, la messagerie privée, les index et la validation MongoDB. Elles ne remplacent pas les tests visuels du navigateur ni un audit de sécurité complet.
+
 ## Travailler à plusieurs avec Git
 
 Règle d'or : **personne ne travaille directement sur `main`**. Chacun a sa branche, puis ouvre une Pull Request.

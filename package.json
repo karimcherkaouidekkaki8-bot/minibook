@@ -5,6 +5,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
+    "test": "node tests/integration.cjs",
     "setup-db": "node setup-db.js",
     "set-passwords": "node set-passwords.js",
     "export-db": "node export-db.js",
