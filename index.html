@@ -161,7 +161,16 @@
     .explore-topic strong { font-size: 15px; }
     .explore-result { margin: 20px 2px 12px; font-size: 19px; letter-spacing: -.3px; }
     .explore-search { flex-wrap: wrap; }
-    .explore-search input { min-width: 110px; }
+    .explore-search input { min-width: 110px; flex: 1; }
+    .search-filters { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+    .search-filters label { display: flex; flex: 1; flex-direction: column; gap: 4px; min-width: 120px; color: var(--muted); font-size: 13px; }
+    .search-filters select { width: 100%; }
+    .people-search { margin-bottom: 12px; }
+    .people-search input { flex: 1; }
+    @media (max-width: 480px) {
+      .explore-search select { flex: 0 0 100%; }
+      .acts .link { padding: 9px 4px; min-width: 0; font-size: 13px; }
+    }
     .analytics-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 18px; }
     .analytics-metric { background: var(--soft); border: 1px solid var(--line); border-radius: 15px; padding: 16px; min-width: 0; }
     .analytics-metric:first-child { background: var(--accent-soft); }
@@ -279,7 +288,7 @@
   <div id="top">
     <div class="inner">
       <a class="logo" href="#/" aria-label="MiniBook home"><span class="logo-mark" aria-hidden="true">m</span>minibook</a>
-      <form id="search" hidden role="search"><input id="q" type="search" aria-label="Search people" placeholder="Search people"></form>
+      <form id="search" hidden role="search"><input id="q" type="search" aria-label="Search people by name or city" placeholder="Search people or city" maxlength="50"></form>
       <span class="spacer"></span>
       <button id="themeToggle" type="button" class="btn light small" aria-pressed="false">Dark</button>
       <span id="who" hidden><span class="who-label">Signed in as <b id="whoName"></b></span><button type="button" class="btn light small" id="logout">Log out</button></span>
@@ -582,13 +591,19 @@
       return row;
     }
 
-    function renderPost(p, onDeleted) {
+    function renderPost(p, onDeleted, onUnsaved) {
       const likeBtn = h("button", { className: "link" });
+      const saveBtn = h("button", { className: "link", type: "button" });
       const likesEl = h("span");
       const commentsEl = h("span");
       const paint = () => {
         likeBtn.textContent = p.liked ? "Unlike" : "Like";
         likeBtn.className = "link" + (p.liked ? " on" : "");
+        likeBtn.setAttribute("aria-pressed", String(!!p.liked));
+        saveBtn.textContent = p.saved ? "Saved" : "Save";
+        saveBtn.className = "link" + (p.saved ? " on" : "");
+        saveBtn.setAttribute("aria-pressed", String(!!p.saved));
+        saveBtn.title = p.saved ? "Remove from saved publications" : "Save privately";
         likesEl.textContent = "♥ " + p.likesCount;
         commentsEl.textContent = p.commentsCount + (p.commentsCount === 1 ? " comment" : " comments");
       };
@@ -604,6 +619,18 @@
           paint();
         } catch (e) { showError(e); }
         finally { likeBtn.disabled = false; }
+      });
+
+      saveBtn.addEventListener("click", async () => {
+        if (saveBtn.disabled) return;
+        saveBtn.disabled = true;
+        try {
+          const r = await api("/api/posts/" + p._id + "/saved", { method: p.saved ? "DELETE" : "PUT" });
+          p.saved = r.saved;
+          paint();
+          if (!p.saved && onUnsaved) onUnsaved();
+        } catch (e) { showError(e); }
+        finally { saveBtn.disabled = false; }
       });
 
       const list = h("div");
@@ -713,12 +740,12 @@
         p.media ? mediaEl(p.media) : null,
         tags,
         h("div", { className: "stats" }, likesEl, commentsEl),
-        h("div", { className: "acts" }, likeBtn, h("button", { className: "link", textContent: "Comment", onclick: () => input.focus() })),
+        h("div", { className: "acts" }, likeBtn, h("button", { className: "link", textContent: "Comment", onclick: () => input.focus() }), saveBtn),
         viewAll, list, form);
     }
 
     // A paginated list of posts. buildUrl(page) gives the API url.
-    function postList(buildUrl, emptyText) {
+    function postList(buildUrl, emptyText, removeOnUnsaved = false) {
       const list = h("div");
       const empty = h("p", { className: "muted center", textContent: emptyText, hidden: true });
       const more = h("button", { className: "btn light more", textContent: "Load more", hidden: true });
@@ -731,7 +758,7 @@
           const d = await api(buildUrl(next));
           if (request !== version) return;
           if (reset) list.replaceChildren();
-          d.items.forEach((p) => list.append(renderPost(p, () => load(true))));
+          d.items.forEach((p) => list.append(renderPost(p, () => load(true), removeOnUnsaved ? () => load(true) : null)));
           page = next; retryReset = false;
           more.hidden = !d.hasMore;
           empty.hidden = list.children.length > 0;
@@ -783,24 +810,68 @@
       main.append(h("h1", { className: "page-title", textContent: "Your feed" }), composer(() => list.reload()), list.el);
     }
 
-    // Explore: hashtag search and popular topics using MongoDB.
-    async function pageExplore(main, rawTag) {
-      const normalizeTag = (value) => String(value || "").trim().toLowerCase().replace(/^#/, "").trim();
-      const tag = normalizeTag(rawTag);
-      const input = h("input", {
-        type: "search", placeholder: "Search a hashtag", value: tag,
-        maxLength: 101, required: true, ariaLabel: "Search a hashtag"
+    function pageSaved(main) {
+      const list = postList(page => "/api/saved?page=" + page,
+        "No saved publications yet. Select Save on any publication to keep it here.", true);
+      currentList = list;
+      main.append(h("h1", { className: "page-title", textContent: "Saved" }),
+        h("div", { className: "card" }, h("h3", { textContent: "Your saved publications" }),
+          h("p", { className: "muted", textContent: "Only you can see this collection." })), list.el);
+    }
+
+    function selectOptions(label, items, value) {
+      const select = h("select", { ariaLabel: label }, items.map(([v, name]) => h("option", { value: v, textContent: name })));
+      select.value = value;
+      return select;
+    }
+
+    // Explore: text search, hashtags, media filters, sorting and people.
+    async function pageExplore(main, params) {
+      const tag = (params.get("tag") || "").trim().toLowerCase().replace(/^#+/, "");
+      const keyword = (params.get("q") || "").trim();
+      const media = ["all", "image", "video", "text"].includes(params.get("media")) ? params.get("media") : "all";
+      const order = params.get("sort") === "recent" ? "recent" : keyword ? "relevance" : "recent";
+      const mode = selectOptions("Search type", [["posts", "Publications"], ["tags", "Hashtags"], ["people", "People"]], tag && !keyword ? "tags" : "posts");
+      const input = h("input", { type: "search", value: keyword || tag, maxLength: 100, ariaLabel: "Search" });
+      const filter = selectOptions("Media type", [["all", "All types"], ["image", "Images"], ["video", "Videos"], ["text", "Text only"]], media);
+      const sort = selectOptions("Sort order", [["recent", "Most recent"], ["relevance", "Relevance"]], order);
+      const filters = h("div", { className: "search-filters" },
+        h("label", {}, "Media type", filter), h("label", {}, "Sort by", sort));
+      function updateMode() {
+        input.placeholder = mode.value === "tags" ? "Search a hashtag" : mode.value === "people" ? "Name or city" : "Search publication text";
+        input.maxLength = mode.value === "people" ? 50 : 100;
+        filters.hidden = mode.value === "people";
+        sort.disabled = mode.value !== "posts";
+        if (mode.value === "tags") sort.value = "recent";
+      }
+      mode.addEventListener("change", () => {
+        sort.value = mode.value === "posts" ? "relevance" : "recent";
+        updateMode();
       });
-      const form = h("form", { className: "row explore-search" }, input,
-        h("button", { className: "btn", type: "submit", textContent: "Search" }));
-      form.addEventListener("submit", (ev) => {
+      updateMode();
+      const form = h("form", {},
+        h("div", { className: "row explore-search" }, mode, input, h("button", { className: "btn", type: "submit", textContent: "Search" })),
+        filters);
+      form.addEventListener("submit", ev => {
         ev.preventDefault();
-        const value = normalizeTag(input.value);
-        if (!value || value.length > 100) {
-          showError(new Error("Enter a hashtag of 1 to 100 characters."));
+        const value = input.value.trim();
+        if (mode.value === "people") {
+          if (value.length > 50) return showError(new Error("Enter up to 50 characters."));
+          location.hash = "#/people?q=" + encodeURIComponent(value);
           return;
         }
-        const href = hashtagHref(value);
+        const p = new URLSearchParams();
+        if (mode.value === "tags" || value.startsWith("#")) {
+          const t = value.toLowerCase().replace(/^#+/, "");
+          if (value && (!t || /[\s#]/u.test(t))) return showError(new Error("Enter one hashtag without spaces."));
+          if (t) p.set("tag", t);
+        } else if (value) {
+          if (!/[\p{L}\p{N}]/u.test(value)) return showError(new Error("Enter a word to search."));
+          p.set("q", value);
+        }
+        if (filter.value !== "all") p.set("media", filter.value);
+        if (p.has("q")) p.set("sort", sort.value);
+        const href = "#/explore" + (p.toString() ? "?" + p.toString() : "");
         if (location.hash === href && currentList) currentList.reload();
         else location.hash = href;
       });
@@ -810,23 +881,18 @@
       main.append(
         h("div", { className: "card explore-head" },
           h("h2", { textContent: "Explore" }),
-          h("p", { className: "muted", textContent: "Find public posts by topic." }), form),
-        h("div", { className: "card" },
-          h("h3", { textContent: "Popular hashtags" }), trendList)
+          h("p", { className: "muted", textContent: "Discover publications, topics and people." }), form),
+        h("div", { className: "card" }, h("h3", { textContent: "Popular hashtags" }), trendList)
       );
 
-      if (tag && tag.length <= 100) {
-        const list = postList(
-          (page) => "/api/posts/search?tag=" + encodeURIComponent(tag) + "&page=" + page,
-          "No publications found for #" + tag + "."
-        );
-        currentList = list;
-        main.append(h("h2", { className: "explore-result", textContent: "Publications · #" + tag }), list.el);
-      } else if (tag) {
-        main.append(h("p", { className: "muted center", textContent: "Use a hashtag of 100 characters or less." }));
-      } else {
-        main.append(h("p", { className: "muted center", textContent: "Select a popular hashtag or enter a search." }));
-      }
+      const search = new URLSearchParams({ media, sort: order });
+      if (tag) search.set("tag", tag);
+      if (keyword) search.set("q", keyword);
+      const endpoint = tag || keyword ? "/api/posts/search" : "/api/posts/discover";
+      const list = postList(page => endpoint + "?" + search.toString() + "&page=" + page,
+        "No matching publications. Try another keyword or filter.");
+      currentList = list;
+      main.append(h("h2", { className: "explore-result", textContent: tag || keyword ? "Search results" : "Recent publications" }), list.el);
 
       try {
         const rows = await api("/api/posts/trending-tags");
@@ -970,6 +1036,7 @@
 
     async function pageProfile(main, id) {
       const u = await api("/api/users/" + id);
+      if (!main.isConnected) return;
       const followersEl = h("b", { textContent: u.followersCount });
       const fb = followButton(u, () => { followersEl.textContent = u.followersCount; });
       const editor = u.isMe ? profileEditor(u) : null;
@@ -1001,18 +1068,39 @@
     }
 
     async function pagePeople(main, q) {
-      const list = await api("/api/users?q=" + encodeURIComponent(q));
-      const card = h("div", { className: "card" },
-        h("h3", { textContent: q ? 'People matching "' + q + '"' : "Everyone" }));
-      if (!list.length) card.append(h("p", { className: "muted", textContent: "No one found." }));
-      list.forEach((u) => card.append(h("div", { className: "prow" },
-        avatar(u, 44),
-        h("div", { className: "grow" },
-          profileLink(u._id, u.username),
-          h("div", { className: "muted", textContent: [u.city, u.followersCount + " followers"].filter(Boolean).join(" · ") }),
-          h("div", { textContent: u.bio || "" })),
-        h("div", { className: "mini" }, followButton(u), msgButton(u)))));
-      main.append(card);
+      const input = h("input", { type: "search", value: q, maxLength: 50, placeholder: "Search by name or city", ariaLabel: "Search by name or city" });
+      const form = h("form", { className: "row people-search" }, input,
+        h("button", { className: "btn", type: "submit", textContent: "Search" }));
+      const list = h("div");
+      const empty = h("p", { className: "muted", textContent: "No matching people.", hidden: true });
+      const more = h("button", { className: "btn light more", textContent: "Load more", hidden: true });
+      let page = 0, loading = false;
+      async function load() {
+        if (loading) return;
+        loading = true; more.disabled = true; more.textContent = "Loading…";
+        try {
+          const d = await api("/api/users?q=" + encodeURIComponent(q) + "&page=" + (page + 1));
+          if (!main.isConnected) return;
+          d.items.forEach(u => list.append(h("div", { className: "prow" }, avatar(u, 44),
+            h("div", { className: "grow" }, profileLink(u._id, u.username),
+              h("div", { className: "muted", textContent: [u.city, u.followersCount + " followers"].filter(Boolean).join(" · ") }),
+              h("div", { textContent: u.bio || "" })),
+            h("div", { className: "mini" }, followButton(u), msgButton(u)))));
+          page++; empty.hidden = list.children.length > 0;
+          more.hidden = !d.hasMore; more.textContent = "Load more";
+        } catch (e) { if (main.isConnected) { showError(e); more.hidden = false; more.textContent = "Retry"; } }
+        finally { loading = false; more.disabled = false; }
+      }
+      form.addEventListener("submit", ev => {
+        ev.preventDefault();
+        const hash = "#/people?q=" + encodeURIComponent(input.value.trim());
+        if (location.hash !== hash) location.hash = hash;
+        else route();
+      });
+      more.addEventListener("click", load);
+      main.append(h("h1", { className: "page-title", textContent: "People" }),
+        h("div", { className: "card" }, form, h("h3", { textContent: q ? 'People matching "' + q + '"' : "Everyone" }), list, empty, more));
+      await load();
     }
 
     // ---------- notifications and post detail ----------
@@ -1152,6 +1240,7 @@
         }
       }
       await loadConvs();
+      if (!main.isConnected) return;
       const convTimer = setInterval(() => {
         if (!convBox.isConnected) return clearInterval(convTimer);
         loadConvs();
@@ -1163,6 +1252,7 @@
       }
 
       const d = await api("/api/messages/" + otherId);
+      if (!main.isConnected) return;
       const log = h("div", { className: "log" });
       const seen = new Set();
       let last = null;
@@ -1237,6 +1327,7 @@
         h("nav", { className: "card nav", ariaLabel: "MiniBook" },
           navLink("#/", "Home", "⌂", path === "/"),
           navLink("#/explore", "Explore", "#", path === "/explore"),
+          navLink("#/saved", "Saved", "▱", path === "/saved"),
           navLink("#/stats", "Statistics", "▥", path === "/stats"),
           navLink("#" + mine, "My profile", "◉", path === mine),
           navLink("#/people", "People", "♙", path === "/people"),
@@ -1246,9 +1337,12 @@
             h("span", { id: "unreadBadge", className: "badge", textContent: unreadCount, hidden: !unreadCount }))));
     }
 
+    let suggestionsVersion = 0;
     async function loadSuggestions() {
+      const version = ++suggestionsVersion, account = state.me, hash = location.hash;
       try {
         const list = await api("/api/suggestions");
+        if (version !== suggestionsVersion || account !== state.me || hash !== location.hash) return;
         $("right").replaceChildren(h("div", { className: "card" },
           h("h3", { textContent: "People you may know" }),
           list.length
@@ -1266,14 +1360,15 @@
       const [rawPath, query] = location.hash.slice(1).split("?");
       const path = rawPath || "/";
       const params = new URLSearchParams(query || "");
-      const main = $("main");
-      main.replaceChildren();
+      const main = h("div");
+      $("main").replaceChildren(main);
       currentList = null;
       $("layout").classList.toggle("wide", path.startsWith("/messages"));
       renderLeft(path);
       try {
         if (path === "/") await pageFeed(main);
-        else if (path === "/explore") await pageExplore(main, params.get("tag") || "");
+        else if (path === "/explore") await pageExplore(main, params);
+        else if (path === "/saved") pageSaved(main);
         else if (path === "/stats") await pageStats(main);
         else if (path === "/notifications") await pageNotifications(main);
         else if (path.startsWith("/post/")) await pagePost(main, path.split("/")[2]);
@@ -1281,7 +1376,8 @@
         else if (path === "/people") { $("q").value = params.get("q") || ""; await pagePeople(main, params.get("q") || ""); }
         else if (path === "/messages" || path.startsWith("/messages/")) await pageMessages(main, path.split("/")[2] || null);
         else main.append(h("div", { className: "card", textContent: "Page not found." }));
-      } catch (e) { showError(e); }
+      } catch (e) { if (main.isConnected) showError(e); }
+      if (!main.isConnected) return;
       if (!path.startsWith("/messages")) loadSuggestions();
       refreshUnread();
     }

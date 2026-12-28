@@ -34,7 +34,7 @@ app.use((req, res, next) => {
 app.use("/avatars", express.static(path.join(__dirname, "assets", "avatars"), { index: false, maxAge: "7d" }));
 
 const client = new MongoClient(URI);
-let users, posts, sessions, messages, mediaFiles, bucket, likes, comments, notifications;
+let users, posts, sessions, messages, mediaFiles, bucket, likes, comments, notifications, bookmarks;
 let DUMMY_HASH; // sert à garder le même temps de réponse quand l'utilisateur n'existe pas
 
 // =====================================================================
@@ -55,7 +55,7 @@ const wrap = (fn) => (req, res) =>
   });
 
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const pageNumber = (q) => Math.max(1, parseInt(q, 10) || 1);
+const pageNumber = (q) => Math.min(10000, Math.max(1, parseInt(q, 10) || 1));
 
 // Ce que le navigateur a le droit de savoir sur un utilisateur (jamais le hash du mot de passe)
 const userView = (u, me) => ({
@@ -120,13 +120,26 @@ async function clearNotifications(filter) {
 // Utilisé par le fil d'actualité et par le mur d'un profil
 // Les likes et les commentaires sont dans leurs propres collections ("likes" et "comments") :
 // le post ne garde que les compteurs (likesCount, commentsCount).
-async function getPosts(match, me, page) {
-  const rows = await posts
+async function getPosts(match, me, page, options = {}) {
+  const pagination = [{ $skip: (page - 1) * PAGE_SIZE }, { $limit: PAGE_SIZE + 1 }];
+  const prefix = options.saved ? [
+    { $match: { userId: me._id } },
+    { $sort: { savedAt: -1, _id: -1 } },
+    { $lookup: { from: "posts", localField: "postId", foreignField: "_id", as: "post" } },
+    { $unwind: "$post" },
+    ...pagination,
+    { $replaceRoot: { newRoot: "$post" } },
+  ] : [
+    { $match: match },
+    ...(options.relevance ? [
+      { $addFields: { searchScore: { $meta: "textScore" } } },
+      { $sort: { searchScore: -1, createdAt: -1, _id: -1 } },
+    ] : [{ $sort: { createdAt: -1, _id: -1 } }]),
+    ...pagination,
+  ];
+  const rows = await (options.saved ? bookmarks : posts)
     .aggregate([
-      { $match: match },
-      { $sort: { createdAt: -1, _id: -1 } },
-      { $skip: (page - 1) * PAGE_SIZE },
-      { $limit: PAGE_SIZE + 1 }, // +1 pour savoir s'il existe une page suivante
+      ...prefix,
       {
         $lookup: {
           from: "users",
@@ -163,6 +176,8 @@ async function getPosts(match, me, page) {
   // Quels posts ai-je aimés ? Une seule requête sur la collection likes (index postId + userId)
   const mine = await likes.find({ userId: me._id, postId: { $in: ids } }, { projection: { postId: 1 } }).toArray();
   const likedSet = new Set(mine.map((l) => String(l.postId)));
+  const saved = await bookmarks.find({ userId: me._id, postId: { $in: ids } }, { projection: { postId: 1 } }).toArray();
+  const savedSet = new Set(saved.map(b => String(b.postId)));
 
   // Les 3 derniers commentaires de chaque post (collection comments, index postId + createdAt)
   const lastComments = await Promise.all(
@@ -171,6 +186,7 @@ async function getPosts(match, me, page) {
   items.forEach((p, i) => {
     p.author = publicAvatar(p.author);
     p.liked = likedSet.has(String(p._id));
+    p.saved = savedSet.has(String(p._id));
     p.comments = lastComments[i].reverse();
   });
   await addUsernames(items.flatMap((p) => p.comments));
@@ -383,10 +399,16 @@ app.use("/api", requireAuth);
 app.get(
   "/api/users",
   wrap(async (req, res) => {
-    const q = String(req.query.q || "").trim().slice(0, 50);
-    const filter = q ? { username: { $regex: escapeRegex(q), $options: "i" } } : {};
-    const list = await users.find(filter).sort({ username: 1 }).limit(50).toArray();
-    res.json(list.map((u) => userView(u, req.user)));
+    if (req.query.q !== undefined && (typeof req.query.q !== "string" || req.query.q.length > 50))
+      return res.status(400).json({ error: "Search must contain at most 50 characters." });
+    const q = (req.query.q || "").trim();
+    const pattern = { $regex: escapeRegex(q), $options: "i" };
+    const filter = q ? { $or: [{ username: pattern }, { city: pattern }] } : {};
+    const query = users.find(filter, { projection: { passwordHash: 0, email: 0 } }).sort({ username: 1, _id: 1 });
+    if (req.query.page === undefined) return res.json((await query.limit(50).toArray()).map(u => userView(u, req.user)));
+    const size = 20;
+    const list = await query.skip((pageNumber(req.query.page) - 1) * size).limit(size + 1).toArray();
+    res.json({ items: list.slice(0, size).map(u => userView(u, req.user)), hasMore: list.length > size });
   })
 );
 
@@ -538,29 +560,59 @@ app.get(
   })
 );
 
-// Recherche des publications par hashtag
-app.get(
-  "/api/posts/search",
-  wrap(async (req, res) => {
-    const tag = typeof req.query.tag === "string"
-      ? req.query.tag.trim().toLowerCase().replace(/^#/, "")
-      : "";
+// Recherche par texte (index text), hashtag, type de media et ordre.
+async function searchPublications(req, res, requireQuery) {
+  const { q, tag, media, sort } = req.query;
+  if ([q, tag, media, sort].some(v => v !== undefined && typeof v !== "string"))
+    return res.status(400).json({ error: "Invalid search parameters." });
+  const keyword = (q || "").trim();
+  const hashtag = (tag || "").trim().toLowerCase().replace(/^#+/, "");
+  if (keyword.length > 100 || (q !== undefined && (!keyword || !/[\p{L}\p{N}]/u.test(keyword))) ||
+      (tag !== undefined && (!hashtag || hashtag.length > 100 || /[\s#]/u.test(hashtag))))
+    return res.status(400).json({ error: "Enter a valid keyword or hashtag (up to 100 characters)." });
+  if (requireQuery && !keyword && !hashtag)
+    return res.status(400).json({ error: "A keyword or hashtag is required." });
+  if (media !== undefined && !["all", "image", "video", "text"].includes(media))
+    return res.status(400).json({ error: "Invalid media filter." });
+  if (sort !== undefined && !["recent", "relevance"].includes(sort))
+    return res.status(400).json({ error: "Invalid sort order." });
+  const match = {};
+  if (keyword) match.$text = { $search: keyword };
+  if (hashtag) match.tags = hashtag;
+  if (media === "image" || media === "video") match["media.kind"] = media;
+  if (media === "text") match["media.fileId"] = { $exists: false };
+  res.json(await getPosts(match, req.user, pageNumber(req.query.page),
+    { relevance: !!keyword && sort !== "recent" }));
+}
+app.get("/api/posts/search", wrap((req, res) => searchPublications(req, res, true)));
+app.get("/api/posts/discover", wrap((req, res) => searchPublications(req, res, false)));
 
-    if (!tag || tag.length > 100) {
-      return res.status(400).json({
-        error: "A valid hashtag is required"
-      });
-    }
-
-    const result = await getPosts(
-      { tags: tag },
-      req.user,
-      pageNumber(req.query.page)
-    );
-
-    res.json(result);
-  })
-);
+// Collection personnelle : jamais de destinataire ni d'utilisateur choisi par le client.
+app.get("/api/saved", wrap(async (req, res) => {
+  res.json(await getPosts({}, req.user, pageNumber(req.query.page), { saved: true }));
+}));
+app.put("/api/posts/:id/saved", wrap(async (req, res) => {
+  const postId = oid(req.params.id);
+  if (!postId) return res.status(400).json({ error: "Invalid post id" });
+  const filter = { userId: req.user._id, postId };
+  if (!await posts.findOne({ _id: postId }, { projection: { _id: 1 } }))
+    return res.status(404).json({ error: "Publication no longer available" });
+  try {
+    await bookmarks.updateOne(filter, { $setOnInsert: { ...filter, savedAt: new Date() } }, { upsert: true });
+  } catch (e) { if (e.code !== 11000) throw e; }
+  // Fermer la fenetre de concurrence avec une suppression de publication.
+  if (!await posts.findOne({ _id: postId }, { projection: { _id: 1 } })) {
+    await bookmarks.deleteOne(filter);
+    return res.status(404).json({ error: "Publication no longer available" });
+  }
+  res.json({ saved: true });
+}));
+app.delete("/api/posts/:id/saved", wrap(async (req, res) => {
+  const postId = oid(req.params.id);
+  if (!postId) return res.status(400).json({ error: "Invalid post id" });
+  await bookmarks.deleteOne({ userId: req.user._id, postId });
+  res.json({ saved: false });
+}));
 
 // Classement des 10 hashtags les plus populaires
 app.get(
@@ -751,6 +803,7 @@ app.delete(
     if (!removed) return res.status(403).json({ error: "You can only delete your own posts" });
     await likes.deleteMany({ postId });
     await comments.deleteMany({ postId });
+    await bookmarks.deleteMany({ postId });
     await clearNotifications({ postId });
     if (removed.media && removed.media.fileId) {
       await bucket.delete(removed.media.fileId).catch((e) => console.error("GridFS delete:", e.message));
@@ -1274,6 +1327,7 @@ async function main() {
   likes = db.collection("likes");
   comments = db.collection("comments");
   notifications = db.collection("notifications");
+  bookmarks = db.collection("bookmarks");
   mediaFiles = db.collection("media.files");
   bucket = new GridFSBucket(db, { bucketName: "media" });
 
@@ -1296,6 +1350,10 @@ async function main() {
   await notifications.createIndex({ recipientId: 1, _id: -1 });
   await notifications.createIndex({ recipientId: 1, readAt: 1 });
   await notifications.createIndex({ postId: 1 });
+  await bookmarks.createIndex({ userId: 1, postId: 1 }, { unique: true });
+  await bookmarks.createIndex({ userId: 1, savedAt: -1, _id: -1 });
+  await bookmarks.createIndex({ postId: 1 });
+  await posts.createIndex({ content: "text" }, { name: "idx_posts_content_text", default_language: "none" });
 
   // Ménage : fichiers envoyés mais jamais attachés (plus d'1 jour) = orphelins, on les supprime
   try {

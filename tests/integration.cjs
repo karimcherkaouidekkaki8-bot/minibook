@@ -303,6 +303,84 @@ async function main() {
       assert.equal((await notices(a)).length, 0);
     });
 
+    await check("Recherche avancee : texte, filtres, decouverte et utilisateurs", async () => {
+      const id = (await request(a, "POST", "/api/posts", { content: "Café Rabat MiniBook", tags: "voyage" }, 201))._id;
+      const mediaId = (await request(a, "POST", "/api/media?name=cafe.png", png, 201, true)).fileId;
+      const image = (await request(a, "POST", "/api/posts", { content: "Café Rabat", tags: "photo", mediaId }, 201))._id;
+      const search = async query => (await request(b, "GET", "/api/posts/search?" + query)).items;
+      assert.deepEqual(new Set((await search("q=CAFE")).map(p => p._id)), new Set([id, image]));
+      assert.deepEqual((await search("q=cafe&media=image")).map(p => p._id), [image]);
+      assert.deepEqual((await search("q=cafe&media=text")).map(p => p._id), [id]);
+      assert.equal((await search("q=cafe&media=video")).length, 0);
+      assert.deepEqual((await search("q=cafe&tag=%23voyage&sort=recent")).map(p => p._id), [id]);
+      assert.deepEqual((await search("q=cafe&sort=recent")).map(p => p._id), [image, id]);
+      assert.equal((await search("q=introuvablesansresultat")).length, 0);
+      const one = await request(b, "GET", "/api/posts/search?q=publication&page=1&sort=recent");
+      const two = await request(b, "GET", "/api/posts/search?q=publication&page=2&sort=recent");
+      assert.equal(one.items.length, 10);
+      assert.equal(two.items.length, 1);
+      assert.equal(one.hasMore, true);
+      assert.equal(two.hasMore, false);
+      assert.equal(new Set([...one.items, ...two.items].map(p => p._id)).size, 11);
+      assert.equal((await request(b, "GET", "/api/posts/discover")).items[0]._id, image);
+      await request(b, "GET", "/api/posts/search?q=%20", undefined, 400);
+      await request(b, "GET", "/api/posts/search?q=cafe&media=bad", undefined, 400);
+      await request(b, "GET", "/api/posts/search?q=cafe&sort=bad", undefined, 400);
+      const people = await request(b, "GET", "/api/users?q=SALE&page=1");
+      assert.equal(people.items.length, 1);
+      assert.equal(people.items[0]._id, alice);
+      assert.equal(people.items[0].email, undefined);
+      assert.equal(people.items[0].passwordHash, undefined);
+      assert.equal(people.items[0].gender, undefined);
+      assert.equal(people.hasMore, false);
+      assert.equal((await request(b, "GET", "/api/users?q=alice")).length, 1);
+      assert.equal((await request(b, "GET", "/api/users?q=%5B&page=1")).items.length, 0);
+      await request(b, "GET", "/api/users?q=" + "x".repeat(51), undefined, 400);
+      await request(a, "DELETE", "/api/posts/" + image);
+      await request(a, "DELETE", "/api/posts/" + id);
+    });
+
+    await check("Favoris : confidentialite, idempotence, pagination et cascade", async () => {
+      const ids = [];
+      for (let i = 0; i < 12; i++)
+        ids.push((await request(a, "POST", "/api/posts", { content: "Favori " + i, tags: "" }, 201))._id);
+      const url = id => "/api/posts/" + id + "/saved";
+      const saved = (s, page = 1) => request(s, "GET", "/api/saved?page=" + page);
+      await request({}, "GET", "/api/saved", undefined, 401);
+      await request({}, "PUT", url(ids[0]), undefined, 401);
+      await request(b, "PUT", url(new ObjectId()), undefined, 404);
+      await request(b, "PUT", url("bad"), undefined, 400);
+      const before = (await request(a, "GET", "/api/notifications/unread")).count;
+      for (const id of ids) assert.equal((await request(b, "PUT", url(id))).saved, true);
+      // Reenregistrer n'ajoute pas une ligne et ne change pas l'ordre.
+      await request(b, "PUT", url(ids[0]), { userId: alice });
+      await request(c, "PUT", url(ids[0]));
+      const bookmark = db.collection("bookmarks");
+      assert.equal(await bookmark.countDocuments({ userId: new ObjectId(bob) }), 12);
+      assert.equal((await saved(a)).items.length, 0);
+      assert.equal((await saved(c)).items.length, 1);
+      const first = await saved(b), second = await saved(b, 2);
+      assert.equal(first.items.length, 10);
+      assert.equal(second.items.length, 2);
+      assert.equal(first.hasMore, true);
+      assert.equal(second.hasMore, false);
+      assert.deepEqual([...first.items, ...second.items].map(p => p._id), ids.slice().reverse());
+      assert.ok([...first.items, ...second.items].every(p => p.saved && p.likesCount === 0));
+      assert.equal((await request(b, "GET", "/api/posts/" + ids[0])).saved, true);
+      assert.equal((await request(a, "GET", "/api/posts/" + ids[0])).saved, false);
+      assert.equal((await request(a, "GET", "/api/notifications/unread")).count, before);
+      await request(b, "DELETE", url(ids[0]));
+      await request(b, "DELETE", url(ids[0]));
+      assert.equal((await request(b, "GET", "/api/posts/" + ids[0])).saved, false);
+      assert.equal((await request(c, "GET", "/api/posts/" + ids[0])).saved, true);
+      await request(a, "DELETE", "/api/posts/" + ids[0]);
+      assert.equal((await saved(c)).items.length, 0);
+      assert.equal(await bookmark.countDocuments({ postId: new ObjectId(ids[0]) }), 0);
+      for (const id of ids.slice(1)) await request(a, "DELETE", "/api/posts/" + id);
+      assert.equal((await saved(b)).items.length, 0);
+      assert.equal(await bookmark.countDocuments({}), 0);
+    });
+
     await check("GridFS : ajout, lecture, remplacement et retrait de photo", async () => {
       const route = "/api/users/me/avatar";
       await request(a, "PUT", route, Buffer.from("not an image"), 400, true);
@@ -355,13 +433,19 @@ async function main() {
       assert.ok((await db.collection("likes").indexes()).some(i => i.unique && i.key.postId === 1 && i.key.userId === 1));
       assert.ok((await db.collection("sessions").indexes()).some(i => i.key.expiresAt === 1 && i.expireAfterSeconds === 0));
       await assert.rejects(db.collection("comments").insertOne({ text: "Invalide" }), e => e.code === 121);
+      assert.equal(indexes.find(i => i.name === "idx_posts_content_text")?.weights?.content, 1);
+      const savedIndexes = await db.collection("bookmarks").indexes();
+      assert.ok(savedIndexes.some(i => i.unique && i.key.userId === 1 && i.key.postId === 1));
+      assert.ok(savedIndexes.some(i => i.key.userId === 1 && i.key.savedAt === -1 && i.key._id === -1));
+      assert.ok(savedIndexes.some(i => i.key.postId === 1 && !i.key.userId));
+      await assert.rejects(db.collection("bookmarks").insertOne({ postId: new ObjectId() }), e => e.code === 121);
       const noticeIndexes = await db.collection("notifications").indexes();
       assert.ok(noticeIndexes.some(i => i.unique && i.key.eventKey === 1));
       assert.ok(noticeIndexes.some(i => i.key.recipientId === 1 && i.key._id === -1));
       assert.ok(noticeIndexes.some(i => i.key.recipientId === 1 && i.key.readAt === 1));
       await assert.rejects(db.collection("notifications").insertOne({ type: "invalid" }), e => e.code === 121);
     });
-    console.log("\nRESULTAT : " + passed + "/12 groupes de tests reussis.");
+    console.log("\nRESULTAT : " + passed + "/14 groupes de tests reussis.");
   } finally {
     try {
       if (child) {

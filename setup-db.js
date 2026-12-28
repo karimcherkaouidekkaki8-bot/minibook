@@ -97,6 +97,18 @@ const notificationsValidator = {
   },
 };
 
+const bookmarksValidator = {
+  $jsonSchema: {
+    bsonType: "object",
+    required: ["userId", "postId", "savedAt"],
+    properties: {
+      userId: { bsonType: "objectId" },
+      postId: { bsonType: "objectId" },
+      savedAt: { bsonType: "date" },
+    },
+  },
+};
+
 const messagesValidator = {
   $jsonSchema: {
     bsonType: "object",
@@ -145,6 +157,8 @@ await db.collection("posts").createIndex(
 );
 
 console.log("posts: hashtag search index ready");
+  await db.collection("posts").createIndex({ content: "text" }, { name: "idx_posts_content_text", default_language: "none" });
+  console.log("posts: full-text search index ready");
   await db.collection("likes").createIndex({ postId: 1, userId: 1 }, { unique: true });
   await db.collection("likes").createIndex({ userId: 1 });
   await db.collection("comments").createIndex({ postId: 1, createdAt: 1 });
@@ -165,6 +179,14 @@ console.log("posts: hashtag search index ready");
   await n.createIndex({ recipientId: 1, readAt: 1 });
   await n.createIndex({ postId: 1 });
   console.log("notifications: validator + 4 indexes ready");
+
+  if (existing.includes("bookmarks")) await db.command({ collMod: "bookmarks", validator: bookmarksValidator });
+  else await db.createCollection("bookmarks", { validator: bookmarksValidator });
+  const bookmarks = db.collection("bookmarks");
+  await bookmarks.createIndex({ userId: 1, postId: 1 }, { unique: true });
+  await bookmarks.createIndex({ userId: 1, savedAt: -1, _id: -1 });
+  await bookmarks.createIndex({ postId: 1 });
+  console.log("bookmarks: validator + 3 indexes ready");
 
   // GridFS crée media.files / media.chunks tout seul au premier envoi ; on prépare ses index
   await db.collection("media.files").createIndex({ filename: 1, uploadDate: 1 });

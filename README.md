@@ -69,7 +69,7 @@ photos/vidéos, fichier lourd non versionné), puis commit des fichiers `db-expo
 | `set-passwords.js` | Donne un mot de passe aux comptes de test |
 | `export-db.js` / `import-db.js` | Export et import JSON de la base |
 
-Collections : `users`, `posts`, `likes`, `comments`, `messages`, `notifications`, `sessions`, `media.files`, `media.chunks`.
+Collections : `users`, `posts`, `likes`, `comments`, `messages`, `notifications`, `bookmarks`, `sessions`, `media.files`, `media.chunks`.
 
 ## Fonctionnalités
 
@@ -80,7 +80,8 @@ Collections : `users`, `posts`, `likes`, `comments`, `messages`, `notifications`
 - Likes et commentaires dans leurs propres collections, avec compteurs dans `posts`
 - Messagerie privée avec photos/vidéos, pastille de non-lus, mise à jour par polling (3 s)
 - Validation `$jsonSchema`, index (dont TTL sur `sessions`, unique sur `likes`)
-- Explore : recherche paginée de publications par tag, hashtags cliquables et classement des plus populaires
+- Explore : recherche paginée par texte et hashtag, filtres de média, tri, hashtags cliquables et classement des plus populaires
+- Saved : collection personnelle de publications enregistrées, indépendante des likes
 - Statistics : compteurs publics, publications par mois, auteurs les plus actifs et publications classées selon leurs interactions
 - Modification de la ville et de la biographie du profil connecté ; édition et suppression de ses propres commentaires
 - Photo de profil ajoutable, remplaçable et supprimable ; affichage des avatars dans les publications, commentaires, profils et messages
@@ -172,6 +173,17 @@ Lancer `npm run setup-db` avant la première utilisation pour mettre à jour le 
 
 Les nouveaux fichiers GridFS enregistrent leur type MIME dans `metadata.contentType`. La lecture accepte aussi l’ancien champ `contentType` pour préserver les photos et vidéos déjà présentes. Le passage au pilote 7 ne nécessite donc pas de réécriture des fichiers GridFS existants.
 
+## Recherche avancée et publications enregistrées
+
+- `GET /api/posts/search?q=cafe&tag=voyage&media=image&sort=relevance&page=1` : recherche MongoDB `$text` sur le contenu, filtre de hashtag exact normalisé (facultatif), média (`all`, `text`, `image`, `video`), tri (`recent`, `relevance`). Au moins un mot-clé ou hashtag est nécessaire.
+- `GET /api/posts/discover` : découverte des publications publiques les plus récentes, mêmes filtres.
+- `GET /api/users?q=Sale&page=1` : recherche par nom ou ville, pagination de 20 utilisateurs ; sans paramètre page, l'ancien format tableau reste disponible. Le texte est échappé avant utilisation comme expression régulière.
+- `GET /api/saved?page=1` : favoris privés, 10 publications, tri par date d'enregistrement décroissante.
+- `PUT /api/posts/:id/saved` et `DELETE /api/posts/:id/saved` : ajouter/retirer un favori, opérations idempotentes, uniquement pour le compte authentifié. Aucun like ni notification n'est créé.
+- Chaque publication expose `saved` uniquement pour la session courante. La suppression d'une publication nettoie ses favoris. Les favoris ne stockent aucune copie du texte ou des médias.
+
+L'index `idx_posts_content_text` utilise `default_language: "none"` : recherche par mots, insensible à la casse et aux accents avec l'index texte de version 3, sans racinisation ni autocomplétion. Le score textuel est calculé par MongoDB et les résultats sont départagés par date et identifiant. L'index composé des hashtags reste en place. La collection `bookmarks` possède un validateur JSON et trois index (couple utilisateur/publication unique, utilisateur/date/identifiant, publication). Lancer `npm run setup-db` avant de redémarrer. La pagination par décalage peut se déplacer lorsqu'une publication est ajoutée, supprimée ou enregistrée pendant la navigation. Les écritures inter-collections ne sont pas transactionnelles sur MongoDB standalone.
+
 ## Publications modifiables et notifications
 
 - `PATCH /api/posts/:id` : le propriétaire modifie le texte (500 caractères) et les hashtags (5 maximum, normalisés, dédupliqués). Le filtre MongoDB inclut `authorId`. L'opération met à jour `editedAt` sans remplacer le média GridFS, les compteurs ou la date de publication.
@@ -194,9 +206,9 @@ Avec MongoDB local démarré et les dépendances installées, lancer :
 npm test
 ```
 
-Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée trois utilisateurs fictifs, exécute douze groupes de tests API et MongoDB, puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
+Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée trois utilisateurs fictifs, exécute quatorze groupes de tests API et MongoDB, puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
 
-Les vérifications couvrent l'authentification, le profil, les hashtags et leur pagination, les likes et commentaires, les agrégations statistiques, les photos GridFS, la messagerie privée, les index, la validation MongoDB, l'édition des publications et la confidentialité des notifications. Elles ne remplacent pas les tests visuels du navigateur ni un audit de sécurité complet.
+Les vérifications couvrent l'authentification, le profil, les hashtags et leur pagination, les likes et commentaires, les agrégations statistiques, les photos GridFS, la messagerie privée, les index, la validation MongoDB, l'édition des publications la confidentialité des notifications, les favoris privés et la recherche avancée. Elles ne remplacent pas les tests visuels du navigateur ni un audit de sécurité complet.
 
 ## Travailler à plusieurs avec Git
 
