@@ -1,7 +1,7 @@
 // Tests d'intégration locaux : aucune donnée réelle, aucun accès à Atlas.
 const assert = require("node:assert/strict");
 const { spawn, spawnSync } = require("node:child_process");
-const { randomBytes } = require("node:crypto");
+const { randomBytes, createHash } = require("node:crypto");
 const { mkdtempSync, rmSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
@@ -431,11 +431,88 @@ async function main() {
       assert.equal(conversation.messages[1].text, "Reponse");
     });
 
+    await check("Sessions du compte : confidentialite et deconnexion des autres sessions", async () => {
+      const route = "/api/account/sessions";
+      await request({}, "GET", route, undefined, 401);
+      await request({}, "DELETE", route + "/others", undefined, 401);
+      const other1 = {}, other2 = {};
+      const loginAlice = session => request(session, "POST", "/api/auth/login", { identifier: "alice_test", password });
+      await loginAlice(other1); await loginAlice(other2);
+      const list = await request(a, "GET", route);
+      assert.equal(list.count, 3);
+      assert.equal(list.items.length, 3);
+      assert.equal(list.items[0].current, true);
+      assert.equal(list.items.filter(item => item.current).length, 1);
+      assert.ok(list.items.every(item => item.createdAt && item.expiresAt &&
+        Object.keys(item).sort().join(",") === "createdAt,current,expiresAt"));
+      assert.equal((await request(b, "GET", route)).count, 1);
+      assert.equal((await request(a, "DELETE", route + "/others")).revoked, 2);
+      assert.equal((await request(a, "GET", route)).count, 1);
+      assert.equal((await request(a, "DELETE", route + "/others")).revoked, 0);
+      await request(other1, "GET", "/api/auth/me", undefined, 401);
+      await request(other2, "GET", "/api/auth/me", undefined, 401);
+      assert.equal((await request(a, "GET", "/api/auth/me"))._id, alice);
+      assert.equal((await request(b, "GET", "/api/auth/me"))._id, bob);
+    });
+
+    await check("Mot de passe : verification, limitation, rotation et invalidation des sessions", async () => {
+      const route = "/api/account/password";
+      const newPassword = "Next-" + randomBytes(12).toString("hex");
+      const change = (s, body, expected = 200) => request(s, "PATCH", route, body, expected);
+      await change({}, { currentPassword: password, newPassword }, 401);
+      await change(a, { currentPassword: password, newPassword: "short" }, 400);
+      await change(a, { currentPassword: password, newPassword: password }, 400);
+      await change(a, { currentPassword: { $ne: "" }, newPassword }, 400);
+      await change(a, { currentPassword: "wrong-password", newPassword }, 403);
+      assert.equal((await request(a, "GET", "/api/auth/me"))._id, alice);
+
+      const others = {};
+      await request(others, "POST", "/api/auth/login", { identifier: "alice_test", password });
+      const oldCookie = { cookie: a.cookie };
+      const tokenHash = createHash("sha256").update(others.cookie.split("=")[1]).digest("hex");
+      const oldDoc = await db.collection("sessions").findOne({ tokenHash });
+      assert.ok(oldDoc);
+      const before = await db.collection("users").findOne({ _id: new ObjectId(alice) });
+      const response = await change(a, { currentPassword: password, newPassword, userId: bob });
+      assert.deepEqual(response, { ok: true });
+      assert.equal(a.cookie, "sid=");
+      const after = await db.collection("users").findOne({ _id: new ObjectId(alice) });
+      assert.notEqual(after.passwordHash, before.passwordHash);
+      assert.notEqual(after.passwordHash, newPassword);
+      assert.match(after.passwordHash, /^scrypt\$/);
+      assert.match(after.credentialVersion, /^[0-9a-f]{32}$/);
+      assert.ok(after.passwordChangedAt instanceof Date);
+      await request(oldCookie, "GET", "/api/auth/me", undefined, 401);
+      await request(others, "GET", "/api/auth/me", undefined, 401);
+      // Simuler une connexion tardive emise sur l'ancienne version : meme si le
+      // document reapparait apres le nettoyage, le jeton n'est plus autorise.
+      const late = { ...oldDoc }; delete late._id;
+      const inserted = await db.collection("sessions").insertOne(late);
+      await request(others, "GET", "/api/auth/me", undefined, 401);
+      await db.collection("sessions").deleteOne({ _id: inserted.insertedId });
+      await request({}, "POST", "/api/auth/login", { identifier: "alice_test", password }, 401);
+      const logged = await request(a, "POST", "/api/auth/login", { identifier: "alice_test", password: newPassword });
+      assert.equal(logged._id, alice);
+      assert.equal(logged.passwordHash, undefined);
+      assert.equal(logged.credentialVersion, undefined);
+      assert.equal((await request(a, "GET", "/api/account/sessions")).count, 1);
+      assert.equal((await request(b, "GET", "/api/auth/me"))._id, bob);
+      assert.equal((await request(b, "GET", "/api/users/" + alice)).credentialVersion, undefined);
+      // Un utilisateur ne peut pas modifier le mot de passe d'un autre et
+      // les cinq essais invalides verrouillent temporairement la route.
+      for (let i = 0; i < 5; i++) await change(b, { currentPassword: "wrong-password", newPassword }, 403);
+      await change(b, { currentPassword: password, newPassword }, 429);
+      assert.equal((await request(b, "GET", "/api/auth/me"))._id, bob);
+    });
+
     await check("MongoDB : index compose, unicite, TTL et schema", async () => {
       const indexes = await db.collection("posts").indexes();
       assert.deepEqual(indexes.find(i => i.name === "idx_posts_tags_date")?.key, { tags: 1, createdAt: -1, _id: -1 });
       assert.ok((await db.collection("likes").indexes()).some(i => i.unique && i.key.postId === 1 && i.key.userId === 1));
-      assert.ok((await db.collection("sessions").indexes()).some(i => i.key.expiresAt === 1 && i.expireAfterSeconds === 0));
+      const sessionIndexes = await db.collection("sessions").indexes();
+      assert.ok(sessionIndexes.some(i => i.key.expiresAt === 1 && i.expireAfterSeconds === 0));
+      assert.deepEqual(sessionIndexes.find(i => i.name === "idx_sessions_owner_version_date")?.key, { userId: 1, credentialVersion: 1, createdAt: -1 });
+      await assert.rejects(db.collection("sessions").insertOne({ tokenHash: "invalid" }), e => e.code === 121);
       await assert.rejects(db.collection("comments").insertOne({ text: "Invalide" }), e => e.code === 121);
       assert.equal(indexes.find(i => i.name === "idx_posts_content_text")?.weights?.content, 1);
       const savedIndexes = await db.collection("bookmarks").indexes();
@@ -449,7 +526,7 @@ async function main() {
       assert.ok(noticeIndexes.some(i => i.key.recipientId === 1 && i.key.readAt === 1));
       await assert.rejects(db.collection("notifications").insertOne({ type: "invalid" }), e => e.code === 121);
     });
-    console.log("\nRESULTAT : " + passed + "/14 groupes de tests reussis.");
+    console.log("\nRESULTAT : " + passed + "/16 groupes de tests reussis.");
   } finally {
     try {
       if (child) {

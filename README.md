@@ -198,6 +198,19 @@ La collection `notifications` utilise un schéma JSON et quatre index : clé d'�
 
 Le flux de publications protège aussi les requêtes de pagination contre les doubles clics, ne fait avancer la page qu'après une réponse réussie et propose de réessayer en cas d'erreur.
 
+## Paramètres du compte et sécurité des sessions
+
+La rubrique **Settings** (roue dentée dans l'en-tête) affiche le nom d'utilisateur, l'email privé, un lien vers le profil public, le thème du navigateur, le changement de mot de passe et les sessions actives. L'email et le nom d'utilisateur sont en lecture seule dans cette version ; aucun mécanisme de vérification d'email ni de récupération par email n'est simulé.
+
+- `GET /api/account/sessions` : compte et liste des sessions actives du compte authentifié (au maximum 20 lignes, session courante en premier), sans identifiant de session, jeton, hash, adresse IP ni historique de navigation.
+- `DELETE /api/account/sessions/others` : déconnecte uniquement les autres sessions actives du compte authentifié ; la session courante reste valable. Une nouvelle connexion effectuée après la déconnexion reste possible.
+- `PATCH /api/account/password` : JSON `{ currentPassword, newPassword }`. Le serveur exige le mot de passe actuel, valide la longueur (8 à 128 caractères), refuse un mot de passe identique, limite les essais à cinq par compte sur une fenêtre de quinze minutes et calcule un nouveau hash scrypt avec sel aléatoire.
+- Une mise à jour conditionnelle atomique de l'utilisateur change le hash et une version opaque des identifiants (`credentialVersion`). Chaque session est associée à la version valable lors de sa création. Toutes les anciennes sessions sont refusées, même si leur suppression physique est retardée ou si une ancienne connexion se termine tardivement. Le cookie courant est effacé ; l'utilisateur doit se reconnecter.
+- Les anciennes sessions sans version sont compatibles jusqu'au premier changement de mot de passe. La collection `sessions` est validée par MongoDB ; index unique sur le hash du jeton, index TTL sur l'expiration et index composé `idx_sessions_owner_version_date` sur le propriétaire, la version et la date de création.
+- Les préférences de thème restent locales au navigateur. Le limiteur est en mémoire du processus Node, et non partagé entre plusieurs instances ; les sessions expirées et les anciens documents résiduels sont nettoyés par le TTL. Il faut configurer HTTPS et les cookies Secure lors d'un déploiement public. Ce mécanisme n'est pas un audit de sécurité complet.
+
+Exécuter `npm run setup-db` avant le redémarrage pour appliquer le schéma et les index ; aucune migration destructive n'est requise.
+
 ## Tests d'intégration locaux
 
 Avec MongoDB local démarré et les dépendances installées, lancer :
@@ -206,9 +219,9 @@ Avec MongoDB local démarré et les dépendances installées, lancer :
 npm test
 ```
 
-Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée trois utilisateurs fictifs, exécute quatorze groupes de tests API et MongoDB, puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
+Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée trois utilisateurs fictifs, exécute seize groupes de tests API et MongoDB, puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
 
-Les vérifications couvrent l'authentification, le profil, les hashtags et leur pagination, les likes et commentaires, les agrégations statistiques, les photos GridFS, la messagerie privée, les index, la validation MongoDB, l'édition des publications la confidentialité des notifications, les favoris privés et la recherche avancée. Elles ne remplacent pas les tests visuels du navigateur ni un audit de sécurité complet.
+Les vérifications couvrent l'authentification, le profil, les hashtags et leur pagination, les likes et commentaires, les agrégations statistiques, les photos GridFS, la messagerie privée, les index, la validation MongoDB, l'édition des publications, la confidentialité des notifications, les favoris privés, la recherche avancée, la révocation de sessions et le changement de mot de passe. Elles ne remplacent pas les tests visuels du navigateur ni un audit de sécurité complet.
 
 ## Travailler à plusieurs avec Git
 

@@ -241,11 +241,16 @@ function parseCookies(header) {
 // En production avec HTTPS, il faudrait ajouter "; Secure"
 const cookieFlags = "; HttpOnly; SameSite=Lax; Path=/" + (COOKIE_SECURE ? "; Secure" : "");
 
-async function startSession(res, userId) {
+// Une version opaque lie la session aux identifiants valables lors de la connexion.
+// Les comptes/sessions historiques sans version restent compatibles (null).
+const credentialVersion = u => u.credentialVersion || null;
+
+async function startSession(res, userId, version) {
   const token = crypto.randomBytes(32).toString("hex");
   await sessions.insertOne({
     tokenHash: sha256(token),
     userId,
+    credentialVersion: version || null,
     createdAt: new Date(),
     expiresAt: new Date(Date.now() + SESSION_MS),
   });
@@ -255,10 +260,14 @@ async function startSession(res, userId) {
   );
 }
 
+function clearSessionCookie(res) {
+  res.setHeader("Set-Cookie", "sid=" + cookieFlags + "; Max-Age=0");
+}
+
 async function endSession(req, res) {
   const token = parseCookies(req.headers.cookie).sid;
   if (token) await sessions.deleteOne({ tokenHash: sha256(token) });
-  res.setHeader("Set-Cookie", "sid=" + cookieFlags + "; Max-Age=0");
+  clearSessionCookie(res);
 }
 
 // Middleware : retrouve l'utilisateur à partir du cookie. Le serveur ne fait JAMAIS
@@ -273,8 +282,10 @@ const requireAuth = async (req, res, next) => {
     });
     if (!s) return res.status(401).json({ error: "Not logged in" });
     const u = await users.findOne({ _id: s.userId });
-    if (!u) return res.status(401).json({ error: "Not logged in" });
+    if (!u || credentialVersion(u) !== credentialVersion(s))
+      return res.status(401).json({ error: "Not logged in" });
     req.user = u;
+    req.session = s;
     next();
   } catch (e) {
     console.error(e);
@@ -349,7 +360,7 @@ app.post(
       }
       throw e;
     }
-    await startSession(res, doc._id); // on connecte directement le nouveau compte
+    await startSession(res, doc._id, credentialVersion(doc)); // on connecte directement le nouveau compte
     res.status(201).json({ ...userView(doc, doc), email: doc.email });
   })
 );
@@ -375,7 +386,7 @@ app.post(
       return res.status(401).json({ error: "Wrong username/email or password" });
     }
     attempts.delete(key);
-    await startSession(res, u._id);
+    await startSession(res, u._id, credentialVersion(u));
     res.json({ ...userView(u, u), email: u.email });
   })
 );
@@ -396,6 +407,67 @@ app.get("/api/auth/me", requireAuth, (req, res) =>
 // 5. Toutes les routes ci-dessous exigent d'être connecté (req.user)
 // =====================================================================
 app.use("/api", requireAuth);
+
+// Parametres du compte : aucune information privee d'un autre utilisateur.
+app.get("/api/account/sessions", wrap(async (req, res) => {
+  const filter = { userId: req.user._id, credentialVersion: credentialVersion(req.user), expiresAt: { $gt: new Date() } };
+  const otherFilter = { ...filter, _id: { $ne: req.session._id } };
+  const [count, others] = await Promise.all([
+    sessions.countDocuments(filter),
+    sessions.find(otherFilter, { projection: { createdAt: 1, expiresAt: 1 } })
+      .sort({ createdAt: -1, _id: -1 }).limit(19).toArray(),
+  ]);
+  const sessionView = (s, current) => ({ createdAt: s.createdAt, expiresAt: s.expiresAt, current });
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ count, items: [sessionView(req.session, true), ...others.map(s => sessionView(s, false))] });
+}));
+
+app.delete("/api/account/sessions/others", wrap(async (req, res) => {
+  // L'identifiant du compte et de la session courante proviennent uniquement du cookie.
+  const result = await sessions.deleteMany({
+    userId: req.user._id, _id: { $ne: req.session._id },
+    credentialVersion: credentialVersion(req.user), expiresAt: { $gt: new Date() },
+  });
+  res.json({ revoked: result.deletedCount });
+}));
+
+app.patch("/api/account/password", wrap(async (req, res) => {
+  if (!req.is("application/json")) return res.status(415).json({ error: "JSON body required." });
+  const { currentPassword, newPassword } = req.body || {};
+  if (typeof currentPassword !== "string" || !currentPassword || currentPassword.length > 128 ||
+      typeof newPassword !== "string" || newPassword.length < 8 || newPassword.length > 128)
+    return res.status(400).json({ error: "Enter your current password and a new password of 8 to 128 characters." });
+  if (currentPassword === newPassword)
+    return res.status(400).json({ error: "Choose a different password." });
+
+  // Meme limitation temporelle que la connexion, par compte (pas par IP).
+  // Reserver l'essai avant le calcul couteux, y compris en cas de requetes concurrentes.
+  const key = "password-change:" + req.user._id;
+  if (isLimited(key)) return res.status(429).json({ error: "Too many attempts. Try again in 15 minutes." });
+  recordFailure(key);
+  if (!await verifyPassword(currentPassword, req.user.passwordHash))
+    return res.status(403).json({ error: "Current password is incorrect." });
+
+  const passwordHash = await hashPassword(newPassword);
+  const version = crypto.randomBytes(16).toString("hex");
+  // Comparaison atomique : une requete concurrente ne peut pas ecraser un mot de passe deja modifie.
+  const updated = await users.updateOne(
+    { _id: req.user._id, passwordHash: req.user.passwordHash, credentialVersion: credentialVersion(req.user) },
+    { $set: { passwordHash, credentialVersion: version, passwordChangedAt: new Date() } }
+  );
+  if (!updated.matchedCount)
+    return res.status(409).json({ error: "Your credentials changed. Please sign in again." });
+  attempts.delete(key);
+
+  // La nouvelle version invalide IMMEDIATEMENT les anciens jetons via requireAuth.
+  // Le nettoyage est secondaire, y compris si une connexion tardive cree un ancien jeton.
+  try { await sessions.deleteMany({ userId: req.user._id, credentialVersion: credentialVersion(req.user) }); }
+  catch (e) { console.error("Old session cleanup:", e.message); }
+  clearSessionCookie(res);
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ ok: true });
+}));
+
 
 // Lister / rechercher des utilisateurs : /api/users?q=texte
 app.get(
@@ -1341,6 +1413,7 @@ async function main() {
 );
   await sessions.createIndex({ tokenHash: 1 }, { unique: true });
   await sessions.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }); // index TTL
+  await sessions.createIndex({ userId: 1, credentialVersion: 1, createdAt: -1 }, { name: "idx_sessions_owner_version_date" });
   await likes.createIndex({ postId: 1, userId: 1 }, { unique: true });
   await likes.createIndex({ userId: 1 });
   await comments.createIndex({ postId: 1, createdAt: 1 });

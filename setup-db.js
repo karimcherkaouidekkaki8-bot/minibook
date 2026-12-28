@@ -12,6 +12,8 @@ const usersValidator = {
       username: { bsonType: "string", minLength: 3, maxLength: 30 },
       email: { bsonType: "string", maxLength: 100 },
       passwordHash: { bsonType: "string" },
+      credentialVersion: { bsonType: "string", pattern: "^[0-9a-f]{32}$" },
+      passwordChangedAt: { bsonType: "date" },
       bio: { bsonType: "string", maxLength: 200 },
       avatarFileId: { bsonType: "objectId" },
       gender: { enum: ["male", "female", "unspecified"] },
@@ -21,6 +23,21 @@ const usersValidator = {
       createdAt: { bsonType: "date" },
       following: { bsonType: "array", items: { bsonType: "objectId" } },
       followersCount: { bsonType: ["int", "long", "double"], minimum: 0 },
+    },
+  },
+};
+
+// Les anciennes sessions sans credentialVersion restent valides avant changement de mot de passe.
+const sessionsValidator = {
+  $jsonSchema: {
+    bsonType: "object",
+    required: ["tokenHash", "userId", "createdAt", "expiresAt"],
+    properties: {
+      tokenHash: { bsonType: "string", pattern: "^[0-9a-f]{64}$" },
+      userId: { bsonType: "objectId" },
+      credentialVersion: { oneOf: [{ bsonType: "null" }, { bsonType: "string", pattern: "^[0-9a-f]{32}$" }] },
+      createdAt: { bsonType: "date" },
+      expiresAt: { bsonType: "date" },
     },
   },
 };
@@ -134,6 +151,13 @@ const messagesValidator = {
   for (const c of ["users", "posts"]) if (!existing.includes(c)) await db.createCollection(c);
   await db.command({ collMod: "users", validator: usersValidator, validationLevel: "moderate" });
   console.log("users: validator updated (passwordHash allowed)");
+  if (existing.includes("sessions")) await db.command({ collMod: "sessions", validator: sessionsValidator, validationLevel: "moderate" });
+  else await db.createCollection("sessions", { validator: sessionsValidator });
+  const sessions = db.collection("sessions");
+  await sessions.createIndex({ tokenHash: 1 }, { unique: true });
+  await sessions.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+  await sessions.createIndex({ userId: 1, credentialVersion: 1, createdAt: -1 }, { name: "idx_sessions_owner_version_date" });
+  console.log("sessions: validator + 3 indexes ready");
   await db.command({ collMod: "posts", validator: postsValidator, validationLevel: "moderate" });
   console.log("posts: validator updated (empty content allowed when there is media, media field added)");
 
