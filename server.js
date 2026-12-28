@@ -405,6 +405,76 @@ app.get(
   })
 );
 
+// Recherche des publications par hashtag
+app.get(
+  "/api/posts/search",
+  wrap(async (req, res) => {
+    const tag = typeof req.query.tag === "string"
+      ? req.query.tag.trim().toLowerCase().replace(/^#/, "")
+      : "";
+
+    if (!tag || tag.length > 100) {
+      return res.status(400).json({
+        error: "A valid hashtag is required"
+      });
+    }
+
+    const result = await getPosts(
+      { tags: tag },
+      req.user,
+      pageNumber(req.query.page)
+    );
+
+    res.json(result);
+  })
+);
+
+// Classement des 10 hashtags les plus populaires
+app.get(
+  "/api/posts/trending-tags",
+  wrap(async (req, res) => {
+    const result = await posts.aggregate([
+      { $unwind: "$tags" },
+
+      {
+        $match: {
+          tags: { $type: "string", $ne: "" }
+        }
+      },
+
+      {
+        $group: {
+          _id: {
+            tag: "$tags",
+            postId: "$_id"
+          }
+        }
+      },
+
+      {
+        $group: {
+          _id: "$_id.tag",
+          postsCount: { $sum: 1 }
+        }
+      },
+
+      { $sort: { postsCount: -1, _id: 1 } },
+
+      { $limit: 10 },
+
+      {
+        $project: {
+          _id: 0,
+          tag: "$_id",
+          postsCount: 1
+        }
+      }
+    ]).toArray();
+
+    res.json(result);
+  })
+);
+
 // Publier un post (l'auteur est toujours l'utilisateur connecté)
 // Un post peut contenir du texte, une photo/vidéo (mediaId), ou les deux.
 app.post(

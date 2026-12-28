@@ -57,7 +57,20 @@
     .del { margin-left: auto; background: none; border: 0; color: #90949c; cursor: pointer; font-size: 18px; line-height: 1; }
     .del:hover { color: #1d2129; }
     .content { white-space: pre-wrap; word-wrap: break-word; margin: 10px 0 6px; font-size: 15px; }
-    .tags { color: #3b5998; font-size: 13px; }
+    .tags { color: #3b5998; font-size: 13px; display: flex; flex-wrap: wrap; gap: 6px; }
+    .tag-link { display: inline-block; padding: 3px 8px; border-radius: 12px; background: #eef3f9; color: #2d5390; overflow-wrap: anywhere; }
+    .tag-link:hover { background: #dfe8f5; }
+
+    /* Explore and popular hashtags */
+    .explore-head h2 { margin: 0 0 6px; font-size: 19px; color: #26364b; }
+    .explore-head .muted { margin: 0 0 10px; }
+    .explore-trends { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; }
+    .explore-topic { display: flex; flex-direction: column; gap: 4px; padding: 10px; border: 1px solid #dbe3ed; border-radius: 8px; background: #f8fafc; color: #2d5390; overflow-wrap: anywhere; }
+    .explore-topic:hover { background: #eaf1fa; text-decoration: none; border-color: #9db2d2; }
+    .explore-topic strong { font-size: 14px; }
+    .explore-result { margin: 16px 2px 8px; font-size: 16px; }
+    .explore-search { flex-wrap: wrap; }
+    .explore-search input { min-width: 140px; }
     .stats { color: #90949c; font-size: 12px; padding: 6px 0; border-bottom: 1px solid #e9ebee; margin-top: 8px; display: flex; justify-content: space-between; }
     .acts { display: flex; gap: 4px; padding: 4px 0; border-bottom: 1px solid #e9ebee; }
     .link { background: none; border: 0; color: #4b4f56; font-weight: 600; cursor: pointer; padding: 6px 10px; border-radius: 3px; }
@@ -236,6 +249,10 @@
     }
 
     const profileLink = (id, name, cls = "name") => h("a", { href: "#/profile/" + id, className: cls, textContent: name });
+    const hashtagHref = (tag) => "#/explore?tag=" + encodeURIComponent(tag);
+    const tagLink = (tag) => h("a", {
+      href: hashtagHref(tag), className: "tag-link", textContent: "#" + tag
+    });
 
     // ---------- message button ----------
     const msgButton = (u) =>
@@ -404,7 +421,7 @@
           delBtn),
         p.content ? h("div", { className: "content", textContent: p.content }) : null,
         p.media ? mediaEl(p.media) : null,
-        p.tags && p.tags.length ? h("div", { className: "tags", textContent: p.tags.map((t) => "#" + t).join(" ") }) : null,
+        p.tags && p.tags.length ? h("div", { className: "tags" }, p.tags.map(tagLink)) : null,
         h("div", { className: "stats" }, likesEl, commentsEl),
         h("div", { className: "acts" }, likeBtn, h("button", { className: "link", textContent: "Comment", onclick: () => input.focus() })),
         viewAll, list, form);
@@ -458,6 +475,67 @@
       );
       currentList = list;
       main.append(composer(() => list.reload()), list.el);
+    }
+
+    // Explore: hashtag search and popular topics using MongoDB.
+    async function pageExplore(main, rawTag) {
+      const normalizeTag = (value) => String(value || "").trim().toLowerCase().replace(/^#/, "").trim();
+      const tag = normalizeTag(rawTag);
+      const input = h("input", {
+        type: "search", placeholder: "Search a hashtag", value: tag,
+        maxLength: 101, required: true, ariaLabel: "Search a hashtag"
+      });
+      const form = h("form", { className: "row explore-search" }, input,
+        h("button", { className: "btn", type: "submit", textContent: "Search" }));
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        const value = normalizeTag(input.value);
+        if (!value || value.length > 100) {
+          showError(new Error("Enter a hashtag of 1 to 100 characters."));
+          return;
+        }
+        const href = hashtagHref(value);
+        if (location.hash === href && currentList) currentList.reload();
+        else location.hash = href;
+      });
+
+      const trendList = h("div", { className: "explore-trends" },
+        h("p", { className: "muted", textContent: "Loading hashtags…" }));
+      main.append(
+        h("div", { className: "card explore-head" },
+          h("h2", { textContent: "Explore" }),
+          h("p", { className: "muted", textContent: "Find public posts by topic." }), form),
+        h("div", { className: "card" },
+          h("h3", { textContent: "Popular hashtags" }), trendList)
+      );
+
+      if (tag && tag.length <= 100) {
+        const list = postList(
+          (page) => "/api/posts/search?tag=" + encodeURIComponent(tag) + "&page=" + page,
+          "No publications found for #" + tag + "."
+        );
+        currentList = list;
+        main.append(h("h2", { className: "explore-result", textContent: "Publications · #" + tag }), list.el);
+      } else if (tag) {
+        main.append(h("p", { className: "muted center", textContent: "Use a hashtag of 100 characters or less." }));
+      } else {
+        main.append(h("p", { className: "muted center", textContent: "Select a popular hashtag or enter a search." }));
+      }
+
+      try {
+        const rows = await api("/api/posts/trending-tags");
+        if (!trendList.isConnected) return;
+        trendList.replaceChildren(...(rows.length ? rows.map((topic) =>
+          h("a", { className: "explore-topic", href: hashtagHref(topic.tag) },
+            h("strong", { textContent: "#" + topic.tag }),
+            h("span", { className: "muted", textContent: topic.postsCount + (topic.postsCount === 1 ? " publication" : " publications") }))
+        ) : [h("p", { className: "muted", textContent: "No hashtags yet." })]));
+      } catch (e) {
+        if (trendList.isConnected) {
+          trendList.replaceChildren(h("p", { className: "muted", textContent: "Unable to load popular hashtags." }));
+          showError(e);
+        }
+      }
     }
 
     async function pageProfile(main, id) {
@@ -621,6 +699,7 @@
         h("div", { className: "card" }, h("a", { href: "#" + mine, className: "mini" }, avatar(u.username, 36), h("span", { className: "name", textContent: u.username }))),
         h("div", { className: "card nav" },
           navLink("#/", "Home", path === "/"),
+          navLink("#/explore", "Explore", path === "/explore"),
           navLink("#" + mine, "My profile", path === mine),
           navLink("#/people", "People", path === "/people"),
           h("a", { href: "#/messages", className: path.startsWith("/messages") ? "on" : "" },
@@ -654,6 +733,7 @@
       renderLeft(path);
       try {
         if (path === "/") await pageFeed(main);
+        else if (path === "/explore") await pageExplore(main, params.get("tag") || "");
         else if (path.startsWith("/profile/")) await pageProfile(main, path.split("/")[2]);
         else if (path === "/people") { $("q").value = params.get("q") || ""; await pagePeople(main, params.get("q") || ""); }
         else if (path === "/messages" || path.startsWith("/messages/")) await pageMessages(main, path.split("/")[2] || null);
@@ -683,8 +763,7 @@
       authError("");
       clearInterval(unreadTimer);
       unreadTimer = setInterval(refreshUnread, 10000);
-      if (location.hash && location.hash !== "#/") location.hash = "#/"; // triggers route()
-      else route();
+      route(); // Preserve a direct link, including an Explore hashtag, after refresh.
     }
 
     function pickTab(which) {
