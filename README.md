@@ -87,7 +87,7 @@ Collections : `users`, `posts`, `likes`, `comments`, `messages`, `sessions`, `me
 - Interface responsive personnalisée (clair/sombre, préférence locale, navigation mobile, tableaux statistiques et messagerie)
 
 **Reste à faire / idées**
-- Tests automatiques et vrais tests de charge
+- Tests de charge et tests de bout en bout dans un navigateur
 - Compléter les mesures de performance avec des tests de charge reproductibles
 - Supprimer / modifier un message
 - Temps réel avec WebSocket au lieu du polling ; notifications
@@ -144,6 +144,30 @@ Lancer `npm run setup-db` pour actualiser le validateur des utilisateurs. Le con
 
 Le thème visuel de MiniBook est indépendant de la base de données : variables CSS, mode clair/sombre et préférence dans `localStorage`. Sur petits écrans, la navigation conserve les six rubriques en bas de l'écran et la messagerie s'adapte à une colonne. Les photos PNG transparentes utilisent une surface opaque et masquent l'initiale après chargement réussi, avec un retour à l'initiale si l'image ne charge pas.
 
+## Avatars de profil et données de démonstration
+
+Le champ optionnel `users.gender` est validé par le schéma MongoDB (`male`, `female`, `unspecified`). Il peut être choisi à l’inscription ou modifié dans le profil. Les anciens comptes restent compatibles. Les vues publiques exposent la clé d’avatar calculée plutôt que la valeur du champ genre elle-même.
+
+Priorité d’affichage : photo personnelle GridFS, portrait fictif de démonstration, avatar par défaut (masculin, féminin ou neutre), initiale de secours en cas d’erreur. Les fichiers WEBP sont des ressources locales générées, sans dépendance à un service externe. Les portraits sont fictifs et identifiés sur la page de profil.
+
+Pour habiller la base locale de démonstration `social`, exécuter d’abord :
+
+```bash
+node scripts/seed-demo-avatars.cjs
+```
+
+Le script lit les noms du fichier `db-export/users.json`, propose des genres pour les personnages fictifs connus et prévoit des portraits pour environ la moitié des comptes sélectionnés sans photo personnelle. La liste est affichée sans écriture. **Vérifier que les comptes sélectionnés sont fictifs et corriger les propositions dans le script avant validation.** Si le fichier d’export ne correspond pas à la liste des comptes de démonstration, indiquer explicitement leurs noms avec `--users=nom1,nom2`.
+
+Après vérification :
+
+```bash
+node scripts/seed-demo-avatars.cjs --apply
+```
+
+Si une liste explicite a été utilisée, conserver le même paramètre `--users` pour l’application. La commande ne remplace pas les photos personnelles, les genres déjà renseignés ou les portraits existants ; le choix de retirer un portrait est mémorisé. Elle ne déduit pas le genre des nouveaux comptes. Les modifications restent locales ; le dossier d’export n’est pas réécrit automatiquement.
+
+Lancer `npm run setup-db` avant la première utilisation pour mettre à jour le validateur.
+
 ## Compatibilité avec le pilote MongoDB 7
 
 Les nouveaux fichiers GridFS enregistrent leur type MIME dans `metadata.contentType`. La lecture accepte aussi l’ancien champ `contentType` pour préserver les photos et vidéos déjà présentes. Le passage au pilote 7 ne nécessite donc pas de réécriture des fichiers GridFS existants.
@@ -156,7 +180,7 @@ Avec MongoDB local démarré et les dépendances installées, lancer :
 npm test
 ```
 
-Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée trois utilisateurs fictifs, exécute neuf groupes de tests API et MongoDB, puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
+Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée trois utilisateurs fictifs, exécute dix groupes de tests API et MongoDB, puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
 
 Les vérifications couvrent l'authentification, le profil, les hashtags et leur pagination, les likes et commentaires, les agrégations statistiques, les photos GridFS, la messagerie privée, les index et la validation MongoDB. Elles ne remplacent pas les tests visuels du navigateur ni un audit de sécurité complet.
 

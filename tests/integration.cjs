@@ -56,9 +56,9 @@ async function check(name, fn) {
   }
 }
 
-async function register(session, username) {
+async function register(session, username, gender) {
   const user = await request(session, "POST", "/api/auth/register",
-    { username, email: username + "@example.invalid", password }, 201);
+    { username, email: username + "@example.invalid", password, gender }, 201);
   assert.ok(session.cookie);
   assert.equal(user.username, username);
   assert.equal(user.passwordHash, undefined);
@@ -103,8 +103,8 @@ async function main() {
     let alice, bob, post, comment, avatar, attachment;
     await check("Authentification, comptes uniques et routes protegees", async () => {
       await request({}, "GET", "/api/stats", undefined, 401);
-      alice = await register(a, "alice_test");
-      bob = await register(b, "bob_test");
+      alice = await register(a, "alice_test", "female");
+      bob = await register(b, "bob_test", "male");
       await register(c, "charlie_test");
       await request({}, "POST", "/api/auth/register", { username: "alice_test", email: "dup@example.invalid", password }, 409);
       await request({}, "POST", "/api/auth/login", { identifier: "alice_test", password: "incorrect" }, 401);
@@ -127,6 +127,37 @@ async function main() {
       assert.equal((await request(b, "POST", "/api/users/" + alice + "/follow")).followersCount, 0);
     });
 
+    await check("Genre et avatars : preferences, donnees privees et portraits", async () => {
+      const getProfile = (s, id) => request(s, "GET", "/api/users/" + id);
+      const own = await request(a, "GET", "/api/auth/me");
+      assert.equal(own.gender, "female");
+      assert.equal(own.avatarKey, "female");
+      assert.equal((await request(c, "GET", "/api/auth/me")).avatarKey, "neutral");
+      const publicProfile = await getProfile(b, alice);
+      assert.equal(publicProfile.gender, undefined);
+      assert.equal(publicProfile.avatarKey, "female");
+      assert.equal((await getProfile(a, bob)).avatarKey, "male");
+      await request(a, "PATCH", "/api/users/me/profile", { gender: "other-value" }, 400);
+      await request({}, "POST", "/api/auth/register", {
+        username: "bad_gender", email: "bad@example.invalid", password, gender: "invalid"
+      }, 400);
+      await assert.rejects(db.collection("users").updateOne({ _id: new ObjectId(alice) }, { $set: { gender: "invalid" } }), e => e.code === 121);
+      const files = db.collection("users");
+      await files.updateOne({ _id: new ObjectId(bob) }, { $set: { demoAvatar: "portrait-01" } });
+      assert.equal((await getProfile(a, bob)).avatarKey, "portrait-01");
+      // L'utilisateur peut retirer son portrait fictif et ne pas être resélectionné.
+      assert.equal((await request(b, "DELETE", "/api/users/me/avatar")).avatarKey, "male");
+      assert.equal((await files.findOne({ _id: new ObjectId(bob) })).demoAvatarOptOut, true);
+      const changed = await request(a, "PATCH", "/api/users/me/profile", { gender: "unspecified" });
+      assert.equal(changed.avatarKey, "neutral");
+      await request(a, "PATCH", "/api/users/me/profile", { gender: "female" });
+      for (const asset of ["male", "female", "neutral", ...Array.from({length:12},(_,i)=>"portrait-"+String(i+1).padStart(2,"0"))]) {
+        const bytes = await request({}, "GET", "/avatars/" + asset + ".webp");
+        assert.equal(bytes.subarray(0, 4).toString(), "RIFF");
+        assert.equal(bytes.subarray(8, 12).toString(), "WEBP");
+      }
+    });
+
     await check("Hashtags : recherche, tri, pagination et popularite", async () => {
       const ids = [];
       for (let i = 0; i < 12; i++) {
@@ -136,6 +167,8 @@ async function main() {
       const p1 = await request(b, "GET", "/api/posts/search?tag=%23MongoDB&page=1");
       const p2 = await request(b, "GET", "/api/posts/search?tag=mongodb&page=2");
       assert.equal(p1.items.length, 10);
+      assert.equal(p1.items[0].author.avatarKey, "female");
+      assert.equal(p1.items[0].author.gender, undefined);
       assert.equal(p1.hasMore, true);
       assert.equal(p2.hasMore, false);
       assert.deepEqual([...p1.items, ...p2.items].map(p => p._id), ids.reverse());
@@ -154,6 +187,7 @@ async function main() {
       await request(a, "DELETE", route + "/" + comment, undefined, 404);
       const edited = await request(b, "PATCH", route + "/" + comment, { text: "Modifie" });
       assert.equal(edited.text, "Modifie");
+      assert.equal(edited.avatarKey, "male");
       assert.ok(edited.editedAt);
       assert.equal((await request(b, "GET", route))[0].text, "Modifie");
       await request(b, "DELETE", "/api/posts/" + post, undefined, 403);
@@ -167,6 +201,7 @@ async function main() {
       assert.equal(s.commentsCount, 1);
       assert.equal(s.monthly.reduce((sum, m) => sum + m.postsCount, 0), 12);
       assert.equal(s.activeAuthors[0].username, "alice_test");
+      assert.equal(s.activeAuthors[0].avatarKey, "female");
       assert.equal(s.activeAuthors[0].postsCount, 12);
       assert.equal(s.topPosts[0].engagement, 2);
     });
@@ -215,6 +250,8 @@ async function main() {
       assert.equal((await request(b, "GET", "/api/messages/unread")).count, 1);
       const list = await request(b, "GET", "/api/conversations");
       assert.equal(list[0].other.username, "alice_test");
+      assert.equal(list[0].other.avatarKey, "female");
+      assert.equal(list[0].other.gender, undefined);
       assert.equal(list[0].unread, 1);
       assert.equal((await request(b, "GET", "/api/messages/" + alice)).messages[0].text, "Message prive");
       assert.equal((await request(b, "GET", "/api/messages/unread")).count, 0);
@@ -237,7 +274,7 @@ async function main() {
       assert.ok((await db.collection("sessions").indexes()).some(i => i.key.expiresAt === 1 && i.expireAfterSeconds === 0));
       await assert.rejects(db.collection("comments").insertOne({ text: "Invalide" }), e => e.code === 121);
     });
-    console.log("\nRESULTAT : " + passed + "/9 groupes de tests reussis.");
+    console.log("\nRESULTAT : " + passed + "/10 groupes de tests reussis.");
   } finally {
     try {
       if (child) {

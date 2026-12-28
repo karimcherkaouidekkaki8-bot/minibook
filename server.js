@@ -5,6 +5,21 @@ const { MongoClient, ObjectId, GridFSBucket } = require("mongodb");
 
 const { URI, DB_NAME, PORT, COOKIE_SECURE } = require("./config");
 const PAGE_SIZE = 10;
+const GENDERS = new Set(["male", "female", "unspecified"]);
+const DEMO_AVATAR = /^portrait-(0[1-9]|1[0-2])$/;
+const genderOf = (value) => GENDERS.has(value) ? value : "unspecified";
+const validGender = (value) => typeof value === "string" && GENDERS.has(value);
+const avatarKey = (u) => {
+  if (typeof u?.demoAvatar === "string" && DEMO_AVATAR.test(u.demoAvatar)) return u.demoAvatar;
+  const gender = genderOf(u?.gender);
+  return gender === "unspecified" ? "neutral" : gender;
+};
+// Les projections de jointure lisent le genre uniquement pour calculer l'avatar.
+// Seul le propriétaire reçoit la valeur du champ gender (pour le formulaire).
+function publicAvatar(row) {
+  const { gender, demoAvatar, ...view } = row;
+  return { ...view, avatarKey: avatarKey(row) };
+}
 const SESSION_MS = 7 * 24 * 60 * 60 * 1000; // une session dure 7 jours
 
 const app = express();
@@ -14,6 +29,9 @@ app.use((req, res, next) => {
   res.setHeader("X-Frame-Options", "DENY");
   next();
 });
+
+// Seul le dossier d'avatars statiques est public, jamais le répertoire du projet.
+app.use("/avatars", express.static(path.join(__dirname, "assets", "avatars"), { index: false, maxAge: "7d" }));
 
 const client = new MongoClient(URI);
 let users, posts, sessions, messages, mediaFiles, bucket, likes, comments;
@@ -46,6 +64,8 @@ const userView = (u, me) => ({
   city: u.city,
   bio: u.bio,
   avatarFileId: u.avatarFileId || null,
+  avatarKey: avatarKey(u),
+  ...(me && me._id.equals(u._id) ? { gender: genderOf(u.gender) } : {}),
   createdAt: u.createdAt,
   followersCount: u.followersCount || 0,
   followingCount: (u.following || []).length,
@@ -60,13 +80,14 @@ async function addUsernames(comments) {
   );
   if (!ids.length) return comments;
   const found = await users
-    .find({ _id: { $in: ids } }, { projection: { username: 1, avatarFileId: 1 } })
+    .find({ _id: { $in: ids } }, { projection: { username: 1, avatarFileId: 1, gender: 1, demoAvatar: 1 } })
     .toArray();
   const authors = Object.fromEntries(found.map((u) => [String(u._id), u]));
   comments.forEach((c) => {
     const author = authors[String(c.userId)];
     c.username = author?.username || "unknown";
     c.avatarFileId = author?.avatarFileId || null;
+    c.avatarKey = avatarKey(author);
   });
   return comments;
 }
@@ -102,6 +123,8 @@ async function getPosts(match, me, page) {
           "author._id": 1,
           "author.username": 1,
           "author.avatarFileId": 1,
+          "author.gender": 1,
+          "author.demoAvatar": 1,
         },
       },
     ])
@@ -120,6 +143,7 @@ async function getPosts(match, me, page) {
     ids.map((id) => comments.find({ postId: id }).sort({ createdAt: -1 }).limit(3).toArray())
   );
   items.forEach((p, i) => {
+    p.author = publicAvatar(p.author);
     p.liked = likedSet.has(String(p._id));
     p.comments = lastComments[i].reverse();
   });
@@ -248,6 +272,8 @@ app.post(
     const password = String(req.body.password || "");
     const city = String(req.body.city || "").trim().slice(0, 50);
     const bio = String(req.body.bio || "").trim().slice(0, 200);
+    const gender = req.body.gender === undefined ? "unspecified" : req.body.gender;
+    if (!validGender(gender)) return res.status(400).json({ error: "Choose a valid gender option." });
 
     // Toujours valider côté serveur : la validation du navigateur peut être contournée
     if (!/^[a-z0-9_]{3,30}$/.test(username))
@@ -263,6 +289,7 @@ app.post(
       passwordHash: await hashPassword(password),
       bio,
       city,
+      gender,
       createdAt: new Date(),
       following: [],
       followersCount: 0,
@@ -350,9 +377,19 @@ app.patch(
       }
       changes[field] = body[field].trim();
     }
+    if (Object.prototype.hasOwnProperty.call(body, "gender")) {
+      if (!validGender(body.gender)) return res.status(400).json({ error: "Choose a valid gender option." });
+      changes.gender = body.gender;
+    }
     if (!Object.keys(changes).length) return res.status(400).json({ error: "No editable profile fields supplied" });
+    const update = { $set: changes };
+    // Un changement volontaire de genre retire le portrait de démonstration, pas la photo personnelle.
+    if ("gender" in changes && changes.gender !== genderOf(req.user.gender)) {
+      update.$unset = { demoAvatar: "" };
+      changes.demoAvatarOptOut = true;
+    }
     const updated = await users.findOneAndUpdate(
-      { _id: req.user._id }, { $set: changes }, { returnDocument: "after" }
+      { _id: req.user._id }, update, { returnDocument: "after" }
     );
     if (!updated) return res.status(404).json({ error: "User not found" });
     res.json(userView(updated, updated));
@@ -531,7 +568,7 @@ app.get(
               { $unwind: "$author" },
               { $sort: { postsCount: -1, _id: 1 } },
               { $limit: 5 },
-              { $project: { _id: 0, authorId: "$_id", username: "$author.username", avatarFileId: "$author.avatarFileId", postsCount: 1 } }
+              { $project: { _id: 0, authorId: "$_id", username: "$author.username", avatarFileId: "$author.avatarFileId", gender: "$author.gender", demoAvatar: "$author.demoAvatar", postsCount: 1 } }
             ],
             topPosts: [
               { $addFields: {
@@ -542,7 +579,7 @@ app.get(
               { $sort: { engagement: -1, createdAt: -1, _id: -1 } },
               { $limit: 5 },
               { $project: {
-                _id: 0, authorId: 1, username: "$author.username", avatarFileId: "$author.avatarFileId", content: 1,
+                _id: 0, authorId: 1, username: "$author.username", avatarFileId: "$author.avatarFileId", gender: "$author.gender", demoAvatar: "$author.demoAvatar", content: 1,
                 likesCount: { $ifNull: ["$likesCount", 0] },
                 commentsCount: { $ifNull: ["$commentsCount", 0] }, engagement: 1
               } }
@@ -556,8 +593,8 @@ app.get(
       usersCount, likesCount, commentsCount,
       postsCount: (report.total || [])[0]?.count || 0,
       monthly: report.monthly || [],
-      activeAuthors: report.activeAuthors || [],
-      topPosts: report.topPosts || []
+      activeAuthors: (report.activeAuthors || []).map(publicAvatar),
+      topPosts: (report.topPosts || []).map(publicAvatar)
     });
   })
 );
@@ -686,7 +723,7 @@ app.post(
       throw e;
     }
     await posts.updateOne({ _id: postId }, { $inc: { commentsCount: 1 } });
-    res.status(201).json({ ...comment, username: req.user.username, avatarFileId: req.user.avatarFileId || null });
+    res.status(201).json({ ...comment, username: req.user.username, avatarFileId: req.user.avatarFileId || null, avatarKey: avatarKey(req.user) });
   })
 );
 
@@ -706,7 +743,7 @@ app.patch(
       { returnDocument: "after" }
     );
     if (!updated) return res.status(404).json({ error: "Comment not found or not yours" });
-    res.json({ ...updated, username: req.user.username, avatarFileId: req.user.avatarFileId || null });
+    res.json({ ...updated, username: req.user.username, avatarFileId: req.user.avatarFileId || null, avatarKey: avatarKey(req.user) });
   })
 );
 
@@ -832,7 +869,7 @@ app.put(
     try {
       // Retourne l'ancienne référence, même si deux remplacements arrivent en même temps.
       previous = await users.findOneAndUpdate(
-        { _id: userId }, { $set: { avatarFileId: stream.id } }, { returnDocument: "before" }
+        { _id: userId }, { $set: { avatarFileId: stream.id, demoAvatarOptOut: true }, $unset: { demoAvatar: "" } }, { returnDocument: "before" }
       );
     } catch (e) {
       // En cas d'erreur réseau ambiguë, ne pas effacer une image potentiellement référencée.
@@ -847,7 +884,7 @@ app.put(
       return res.status(404).json({ error: "User not found" });
     }
     await cleanupAvatar(previous.avatarFileId, userId);
-    res.json({ avatarFileId: stream.id });
+    res.json({ avatarFileId: stream.id, avatarKey: avatarKey({ gender: previous.gender }) });
   })
 );
 
@@ -855,11 +892,11 @@ app.delete(
   "/api/users/me/avatar",
   wrap(async (req, res) => {
     const previous = await users.findOneAndUpdate(
-      { _id: req.user._id }, { $unset: { avatarFileId: "" } }, { returnDocument: "before" }
+      { _id: req.user._id }, { $unset: { avatarFileId: "", demoAvatar: "" }, $set: { demoAvatarOptOut: true } }, { returnDocument: "before" }
     );
     if (!previous) return res.status(404).json({ error: "User not found" });
     await cleanupAvatar(previous.avatarFileId, req.user._id);
-    res.json({ avatarFileId: null });
+    res.json({ avatarFileId: null, avatarKey: avatarKey({ gender: previous.gender }) });
   })
 );
 
@@ -1028,6 +1065,8 @@ app.get(
             "other._id": 1,
             "other.username": 1,
             "other.avatarFileId": 1,
+            "other.gender": 1,
+            "other.demoAvatar": 1,
             last: {
               text: "$last.text",
               mediaKind: "$last.media.kind",
@@ -1038,7 +1077,7 @@ app.get(
         },
       ])
       .toArray();
-    res.json(rows);
+    res.json(rows.map(row => ({ ...row, other: publicAvatar(row.other) })));
   })
 );
 
@@ -1058,7 +1097,7 @@ app.get(
   wrap(async (req, res) => {
     const otherId = oid(req.params.userId);
     if (!otherId) return res.status(400).json({ error: "Invalid id" });
-    const other = await users.findOne({ _id: otherId }, { projection: { username: 1, avatarFileId: 1 } });
+    const other = await users.findOne({ _id: otherId }, { projection: { username: 1, avatarFileId: 1, gender: 1, demoAvatar: 1 } });
     if (!other) return res.status(404).json({ error: "User not found" });
 
     const key = conversationKey(req.user._id, otherId);
@@ -1076,7 +1115,7 @@ app.get(
       { conversationKey: key, recipientId: req.user._id, readAt: null },
       { $set: { readAt: new Date() } }
     );
-    res.json({ other, messages: list.map((m) => messageView(m, req.user)) });
+    res.json({ other: publicAvatar(other), messages: list.map((m) => messageView(m, req.user)) });
   })
 );
 
