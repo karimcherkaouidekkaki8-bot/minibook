@@ -80,15 +80,40 @@ Collections : `users`, `posts`, `likes`, `comments`, `messages`, `sessions`, `me
 - Likes et commentaires dans leurs propres collections, avec compteurs dans `posts`
 - Messagerie privée avec photos/vidéos, pastille de non-lus, mise à jour par polling (3 s)
 - Validation `$jsonSchema`, index (dont TTL sur `sessions`, unique sur `likes`)
+- Explore : recherche paginée de publications par tag, hashtags cliquables et classement des plus populaires
+- Statistics : compteurs publics, publications par mois, auteurs les plus actifs et publications classées selon leurs interactions
 
 **Reste à faire / idées**
 - Tests automatiques et vrais tests de charge
-- Comparaison `explain()` COLLSCAN vs IXSCAN et rapport (sprint 1)
+- Compléter les mesures de performance avec des tests de charge reproductibles
 - Supprimer / modifier un commentaire, un message ; modifier le profil, photo de profil
 - Temps réel avec WebSocket au lieu du polling ; notifications
-- Recherche de posts par tag, hashtags cliquables
 - Protection CSRF dédiée, vérification d'email, HTTPS (`COOKIE_SECURE=true`)
 - Nettoyage des anciens fichiers médias orphelins plus fin, limites de débit sur les routes d'envoi
+
+## Module Explore et statistiques
+
+Routes réservées aux utilisateurs connectés :
+
+| Route GET | Rôle |
+|---|---|
+| `/api/posts/search?tag=mongodb&page=1` | Publications par hashtag, pagination existante |
+| `/api/posts/trending-tags` | Dix hashtags ayant le plus de publications distinctes |
+| `/api/stats` | Statistiques publiques, sans accès aux messages privés ni aux sessions |
+
+L'index composé multikey `idx_posts_tags_date` sur `{ tags: 1, createdAt: -1, _id: -1 }` est créé par `setup-db.js` et au démarrage du serveur. Il facilite le filtrage par tag et l'ordre chronologique.
+
+Test local du 28 décembre 2026 sur 65 publications, recherche du tag `mongodb` avec tri décroissant et une limite de 11 :
+
+| Mesure | Avant | Après |
+|---|---:|---:|
+| Plan | COLLSCAN + SORT | IXSCAN + FETCH + LIMIT |
+| Documents examinés | 65 | 11 |
+| Documents retournés | 11 | 11 |
+| Clés examinées | 0 | 11 |
+| Temps mesuré | 2 ms | 10 ms |
+
+La réduction observée du nombre de documents examinés est de 83,1 %. Les temps sont variables sur un jeu de données aussi petit et ne démontrent pas une amélioration de la latence à eux seuls. La page Statistics utilise `$facet`, `$group`, `$dateToString`, `$lookup`, `$sort` et `$project`.
 
 ## Travailler à plusieurs avec Git
 

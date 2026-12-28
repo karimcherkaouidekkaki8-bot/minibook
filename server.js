@@ -475,6 +475,67 @@ app.get(
   })
 );
 
+// Statistiques publiques : un facet calcule plusieurs indicateurs sur les publications.
+// Les messages privés, les sessions et les identifiants de connexion restent exclus.
+app.get(
+  "/api/stats",
+  wrap(async (req, res) => {
+    const [usersCount, likesCount, commentsCount, reports] = await Promise.all([
+      users.countDocuments({}),
+      likes.countDocuments({}),
+      comments.countDocuments({}),
+      posts.aggregate([
+        {
+          $facet: {
+            total: [{ $count: "count" }],
+            monthly: [
+              { $match: { createdAt: { $type: "date" } } },
+              { $group: {
+                _id: { $dateToString: { format: "%Y-%m", date: "$createdAt", timezone: "UTC" } },
+                postsCount: { $sum: 1 }
+              } },
+              { $sort: { _id: -1 } },
+              { $limit: 6 },
+              { $sort: { _id: 1 } },
+              { $project: { _id: 0, month: "$_id", postsCount: 1 } }
+            ],
+            activeAuthors: [
+              { $group: { _id: "$authorId", postsCount: { $sum: 1 } } },
+              { $lookup: { from: "users", localField: "_id", foreignField: "_id", as: "author" } },
+              { $unwind: "$author" },
+              { $sort: { postsCount: -1, _id: 1 } },
+              { $limit: 5 },
+              { $project: { _id: 0, authorId: "$_id", username: "$author.username", postsCount: 1 } }
+            ],
+            topPosts: [
+              { $addFields: {
+                engagement: { $add: [ { $ifNull: ["$likesCount", 0] }, { $ifNull: ["$commentsCount", 0] } ] }
+              } },
+              { $lookup: { from: "users", localField: "authorId", foreignField: "_id", as: "author" } },
+              { $unwind: "$author" },
+              { $sort: { engagement: -1, createdAt: -1, _id: -1 } },
+              { $limit: 5 },
+              { $project: {
+                _id: 0, authorId: 1, username: "$author.username", content: 1,
+                likesCount: { $ifNull: ["$likesCount", 0] },
+                commentsCount: { $ifNull: ["$commentsCount", 0] }, engagement: 1
+              } }
+            ]
+          }
+        }
+      ]).toArray()
+    ]);
+    const report = reports[0] || {};
+    res.json({
+      usersCount, likesCount, commentsCount,
+      postsCount: (report.total || [])[0]?.count || 0,
+      monthly: report.monthly || [],
+      activeAuthors: report.activeAuthors || [],
+      topPosts: report.topPosts || []
+    });
+  })
+);
+
 // Publier un post (l'auteur est toujours l'utilisateur connecté)
 // Un post peut contenir du texte, une photo/vidéo (mediaId), ou les deux.
 app.post(
