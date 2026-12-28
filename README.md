@@ -84,6 +84,7 @@ Collections : `users`, `posts`, `likes`, `comments`, `messages`, `sessions`, `me
 - Statistics : compteurs publics, publications par mois, auteurs les plus actifs et publications classées selon leurs interactions
 - Modification de la ville et de la biographie du profil connecté ; édition et suppression de ses propres commentaires
 - Photo de profil ajoutable, remplaçable et supprimable ; affichage des avatars dans les publications, commentaires, profils et messages
+- Interface responsive personnalisée (clair/sombre, préférence locale, navigation mobile, tableaux statistiques et messagerie)
 
 **Reste à faire / idées**
 - Tests automatiques et vrais tests de charge
@@ -138,6 +139,10 @@ Le document utilisateur contient le champ optionnel `avatarFileId` (ObjectId). I
 - Les résultats API et les jointures `$lookup` exposent l'identifiant de la photo pour afficher un avatar cohérent. Sans photo (ou en cas d'erreur de chargement), l'initiale reste visible.
 
 Lancer `npm run setup-db` pour actualiser le validateur des utilisateurs. Le contrôle de signature ne remplace pas un décodage complet ou une analyse antivirus. Un nettoyage périodique des fichiers de profil orphelins après une interruption reste à améliorer.
+
+## Interface responsive
+
+Le thème visuel de MiniBook est indépendant de la base de données : variables CSS, mode clair/sombre et préférence dans `localStorage`. Sur petits écrans, la navigation conserve les six rubriques en bas de l'écran et la messagerie s'adapte à une colonne. Les photos PNG transparentes utilisent une surface opaque et masquent l'initiale après chargement réussi, avec un retour à l'initiale si l'image ne charge pas.
 
 ## Travailler à plusieurs avec Git
 
