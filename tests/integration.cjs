@@ -102,6 +102,10 @@ async function main() {
     const a = {}, b = {}, c = {};
     let alice, bob, post, comment, avatar, attachment;
     await check("Authentification, comptes uniques et routes protegees", async () => {
+      const icon = await fetch(base + "/favicon.svg");
+      assert.equal(icon.status, 200);
+      assert.match(icon.headers.get("content-type") || "", /^image\/svg\+xml/);
+      assert.match(await icon.text(), /viewBox="0 0 64 64"/);
       await request({}, "GET", "/api/stats", undefined, 401);
       alice = await register(a, "alice_test", "female");
       bob = await register(b, "bob_test", "male");

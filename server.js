@@ -305,6 +305,8 @@ function recordFailure(key) {
 // 4. Routes d'authentification (publiques)
 // =====================================================================
 app.get("/", (req, res) => res.sendFile(path.join(__dirname, "index.html")));
+// Favicon public : un seul fichier expose, jamais le dossier du projet.
+app.get("/favicon.svg", (req, res) => res.sendFile(path.join(__dirname, "assets", "favicon.svg")));
 
 app.post(
   "/api/auth/register",
