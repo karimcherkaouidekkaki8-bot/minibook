@@ -217,6 +217,12 @@ Les compteurs Followers et Following sont des liens vers deux listes paginées (
 
 Le propriétaire peut ajouter, remplacer ou retirer une couverture JPG, PNG ou WEBP (5 Mo maximum, signature MIME vérifiée). La couverture a une référence `users.coverFileId` séparée de la photo personnelle et un fichier GridFS de type `cover` ; seules les couvertures actuelles sont accessibles aux autres utilisateurs connectés. Les anciens fichiers sont supprimés après remplacement ou retrait. Sans couverture, le dégradé MiniBook est conservé. L'image est recadrée dans le navigateur (sans outil de cadrage manuel dans cette version). Les suggestions sont masquées dans Settings. Exécuter `npm run setup-db` pour le nouveau schéma et l'index.
 
+## Messagerie et notifications en temps réel
+
+Le serveur Express expose `GET /api/events` (Server-Sent Events) derrière le middleware de session. Le cookie HttpOnly authentifie le flux ; aucun identifiant de compte, contenu de message ou notification ne transite par les évènements, seulement une indication `messages` ou `notifications`. Le navigateur relit les API correspondantes. Les sessions révoquées ferment leurs flux ; un heartbeat de 15 secondes revérifie également la session. Huit connexions maximum par compte, 500 au total, et actualisation HTTP de secours toutes les cinq secondes si SSE est indisponible (resynchronisation de sécurité toutes les 30 secondes lorsque connecté). Aucun nouveau package ; cette diffusion est en mémoire et suppose un seul processus Node. Pour plusieurs instances, prévoir un bus d'évènements partagé. En production, désactiver la mise en tampon SSE dans le proxy.
+
+La messagerie affiche les messages lus/non lus (Sent/Read), empêche le double envoi concurrent et permet de charger l'historique par pages de 50. Le curseur `before=<messageId>` est validé dans la conversation concernée, avec tri stable date + ObjectId et index `idx_messages_history`. La lecture ne marque pas un message arrivé après le dernier message récupéré. Le centre de notifications réactualise sa première page automatiquement ; les anciennes pages restent accessibles via Load more. Le mode dégradé et la reconnexion synchronisent les messages récents sans doublon.
+
 ## Tests d'intégration locaux
 
 Avec MongoDB local démarré et les dépendances installées, lancer :
@@ -225,7 +231,7 @@ Avec MongoDB local démarré et les dépendances installées, lancer :
 npm test
 ```
 
-Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée trois utilisateurs fictifs, exécute dix-huit groupes de tests API et MongoDB, puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
+Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée trois utilisateurs fictifs, exécute vingt groupes de tests API et MongoDB, puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
 
 Les vérifications couvrent l'authentification, le profil, les hashtags et leur pagination, les likes et commentaires, les agrégations statistiques, les photos GridFS, la messagerie privée, les index, la validation MongoDB, l'édition des publications, la confidentialité des notifications, les favoris privés, la recherche avancée, la révocation de sessions et le changement de mot de passe. Elles ne remplacent pas les tests visuels du navigateur ni un audit de sécurité complet.
 

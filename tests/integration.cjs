@@ -499,6 +499,86 @@ async function main() {
       assert.equal(conversation.messages[1].text, "Reponse");
     });
 
+    await check("Historique prive : pagination stable, curseur et lecture", async () => {
+      const route = "/api/messages/" + alice;
+      for (let i = 0; i < 51; i++) await request(a, "POST", "/api/messages", { to: bob, text: "History " + i }, 201);
+      const first = await request(b, "GET", route);
+      assert.equal(first.messages.length, 50);
+      assert.equal(first.hasOlder, true);
+      const older = await request(b, "GET", route + "?before=" + first.messages[0]._id);
+      assert.equal(older.messages.length, 3);
+      assert.equal(older.hasOlder, false);
+      assert.equal(new Set([...older.messages, ...first.messages].map(m => m._id)).size, 53);
+      await request(b, "GET", route + "?before=invalid", undefined, 400);
+      await request(c, "GET", "/api/messages/" + alice + "?before=" + first.messages[0]._id, undefined, 400);
+      assert.equal((await request(b, "GET", "/api/messages/unread")).count, 0);
+      const recent = await request(a, "GET", "/api/messages/" + bob);
+      assert.ok(recent.messages.filter(m => m.fromMe).every(m => m.readAt));
+    });
+
+    await check("SSE : notifications, messages, confidentialite et revocation", async () => {
+      await request({}, "GET", "/api/events", undefined, 401);
+      async function open(session) {
+        const abort = new AbortController();
+        let reader;
+        try {
+          const res = await fetch(base + "/api/events", { headers: { Cookie: session.cookie }, signal: abort.signal });
+          assert.equal(res.status, 200);
+          assert.match(res.headers.get("content-type"), /^text\/event-stream/);
+          reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          async function next() {
+            for (;;) {
+              const end = buffer.indexOf("\n\n");
+              if (end >= 0) {
+                const frame = buffer.slice(0,end); buffer = buffer.slice(end+2);
+                const event = /^event: (.+)$/m.exec(frame)?.[1];
+                const data = /^data: (.+)$/m.exec(frame)?.[1];
+                if (event) return { event, data: JSON.parse(data) };
+                continue;
+              }
+              const chunk = await reader.read();
+              assert.ok(!chunk.done, "Flux SSE ferme");
+              buffer += decoder.decode(chunk.value, { stream: true });
+            }
+          }
+          const read = async () => {
+            let timeout;
+            try { return await Promise.race([next(), new Promise((_, reject) => { timeout = setTimeout(() => { abort.abort(); reject(new Error("Evenement SSE absent")); }, 5000); })]); }
+            finally { clearTimeout(timeout); }
+          };
+          return { read, close: () => { abort.abort(); reader.cancel().catch(() => {}); } };
+        } catch (e) { abort.abort(); throw e; }
+      }
+      const streams = [];
+      try {
+        const sa = await open(a); streams.push(sa);
+        const sb = await open(b); streams.push(sb);
+        const sc = await open(c); streams.push(sc);
+        for (const s of streams) assert.deepEqual(await s.read(), { event: "ready", data: {} });
+        await request(b, "POST", "/api/users/" + alice + "/follow");
+        assert.deepEqual(await sa.read(), { event: "update", data: { resource: "notifications" } });
+        await request(a, "POST", "/api/messages", { to: bob, text: "Secret SSE test" }, 201);
+        assert.deepEqual(await sb.read(), { event: "update", data: { resource: "messages" } });
+        assert.deepEqual(await sa.read(), { event: "update", data: { resource: "messages" } });
+        // Le premier évènement de Charlie doit provenir d'une action qui LE concerne,
+        // et non du message privé ou du follow précédent.
+        const charlie = (await request(c, "GET", "/api/auth/me"))._id;
+        await request(a, "POST", "/api/users/" + charlie + "/follow");
+        assert.deepEqual(await sc.read(), { event: "update", data: { resource: "notifications" } });
+        await request(a, "POST", "/api/users/" + charlie + "/follow");
+        await request(b, "POST", "/api/users/" + alice + "/follow");
+        const other = {};
+        await request(other, "POST", "/api/auth/login", { identifier: "alice_test", password });
+        const revoked = await open(other); streams.push(revoked);
+        assert.deepEqual(await revoked.read(), { event: "ready", data: {} });
+        await request(a, "DELETE", "/api/account/sessions/others");
+        assert.deepEqual(await revoked.read(), { event: "session-expired", data: {} });
+        await request(other, "GET", "/api/auth/me", undefined, 401);
+      } finally { for (const s of streams) s.close(); }
+    });
+
     await check("Sessions du compte : confidentialite et deconnexion des autres sessions", async () => {
       const route = "/api/account/sessions";
       await request({}, "GET", route, undefined, 401);
@@ -575,6 +655,7 @@ async function main() {
 
     await check("MongoDB : index compose, unicite, TTL et schema", async () => {
       const indexes = await db.collection("posts").indexes();
+      assert.deepEqual((await db.collection("messages").indexes()).find(i => i.name === "idx_messages_history")?.key, { conversationKey: 1, createdAt: -1, _id: -1 });
       assert.deepEqual((await db.collection("users").indexes()).find(i => i.name === "idx_users_followers_cursor")?.key, { following: 1, _id: 1 });
       assert.deepEqual(indexes.find(i => i.name === "idx_posts_tags_date")?.key, { tags: 1, createdAt: -1, _id: -1 });
       assert.ok((await db.collection("likes").indexes()).some(i => i.unique && i.key.postId === 1 && i.key.userId === 1));
@@ -595,7 +676,7 @@ async function main() {
       assert.ok(noticeIndexes.some(i => i.key.recipientId === 1 && i.key.readAt === 1));
       await assert.rejects(db.collection("notifications").insertOne({ type: "invalid" }), e => e.code === 121);
     });
-    console.log("\nRESULTAT : " + passed + "/18 groupes de tests reussis.");
+    console.log("\nRESULTAT : " + passed + "/20 groupes de tests reussis.");
   } finally {
     try {
       if (child) {

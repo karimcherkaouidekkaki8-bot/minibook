@@ -195,7 +195,8 @@ console.log("posts: hashtag search index ready");
   await m.createIndex({ conversationKey: 1, createdAt: -1 });
   await m.createIndex({ recipientId: 1, readAt: 1 });
   await m.createIndex({ senderId: 1, createdAt: -1 });
-  console.log("messages: 3 indexes ready");
+  await m.createIndex({ conversationKey: 1, createdAt: -1, _id: -1 }, { name: "idx_messages_history" });
+  console.log("messages: 4 indexes ready");
 
   if (existing.includes("notifications")) await db.command({ collMod: "notifications", validator: notificationsValidator });
   else await db.createCollection("notifications", { validator: notificationsValidator });

@@ -146,6 +146,9 @@
     .page-actions .page-title { margin: 0; flex: 1; }
     .notification-row { display: flex; gap: 12px; align-items: center; padding: 14px; border-bottom: 1px solid var(--line); border-radius: 12px; }
     .notification-row:last-child { border-bottom: 0; }
+    .message-list { display: flex; flex-direction: column; gap: 10px; }
+    .message-history { display: block; align-self: center; margin: 0 auto 10px; }
+    .message-status { margin-left: 6px; color: var(--muted); }
     .notification-row.unread { background: var(--accent-soft); }
     .notification-row .notification-link { color: var(--ink); min-width: 0; overflow-wrap: anywhere; }
     .notification-row .muted { display: block; margin-top: 3px; }
@@ -407,6 +410,51 @@
     let unreadCount = 0;
     let notificationCount = 0, unreadVersion = 0;
     let unreadTimer = null;
+    let eventStream = null, liveConnected = false, liveTimer = null, livePage = null;
+    const liveResources = new Set();
+    let lastFallback = 0;
+    function updateLive(resource) {
+      if (!state.me) return;
+      liveResources.add(resource);
+      if (liveTimer) return;
+      liveTimer = setTimeout(() => {
+        liveTimer = null;
+        const resources = new Set(liveResources); liveResources.clear();
+        if (!state.me) return;
+        refreshUnread();
+        if (livePage) livePage(resources);
+      }, 120);
+    }
+    function stopLive() {
+      if (eventStream) eventStream.close();
+      eventStream = null; liveConnected = false; livePage = null;
+      clearTimeout(liveTimer); liveTimer = null; liveResources.clear();
+    }
+    function startLive() {
+      stopLive();
+      if (!window.EventSource) return;
+      const revision = authRevision;
+      const stream = new EventSource("/api/events");
+      eventStream = stream;
+      const current = () => eventStream === stream && revision === authRevision && !!state.me;
+      stream.addEventListener("ready", () => {
+        if (!current()) return;
+        liveConnected = true; updateLive("all");
+      });
+      stream.addEventListener("update", ev => {
+        if (!current()) return;
+        try {
+          const data = JSON.parse(ev.data);
+          if (["messages", "notifications"].includes(data.resource)) updateLive(data.resource);
+        } catch (_) {}
+      });
+      stream.addEventListener("session-expired", () => {
+        if (current()) showAuth("Your session has expired. Please log in again.");
+      });
+      stream.addEventListener("error", () => {
+        if (current()) { liveConnected = false; updateLive("all"); }
+      });
+    }
     const ALLOWED_MEDIA = ["image/jpeg", "image/png", "image/gif", "image/webp", "video/mp4", "video/webm"];
 
     // ---------- tiny helpers ----------
@@ -423,7 +471,7 @@
 
     async function api(url, opts) {
       const revision = authRevision;
-      const r = await fetch(url, opts);
+      const r = await fetch(url, { cache: "no-store", ...opts });
       const data = await r.json().catch(() => ({}));
       if (r.status === 401 && !url.startsWith("/api/auth/") && state.me && revision === authRevision)
         showAuth("Your session has expired. Please log in again.");
@@ -1279,7 +1327,7 @@
       const section = h("section", {}, h("div", { className: "page-actions" },
         h("h1", { className: "page-title", textContent: "Notifications" }), refresh, all), list, empty, more);
       main.append(section);
-      let next = null, busy = false;
+      let next = null, busy = false, pendingLive = false;
       function makeRow(n) {
         const action = { follow: " started following you.", like: " liked your publication.", comment: " commented on your publication." }[n.type];
         const href = n.postId ? "#/post/" + n.postId : n.actor._id ? "#/profile/" + n.actor._id : "#/people";
@@ -1311,8 +1359,9 @@
         });
         return row;
       }
-      async function load(reset) {
-        if (busy || !section.isConnected) return;
+      async function load(reset, automatic = false) {
+        if (!section.isConnected) return;
+        if (busy) { if (automatic) pendingLive = true; return; }
         busy = true; refresh.disabled = more.disabled = all.disabled = true;
         more.textContent = "Loading…";
         try {
@@ -1324,8 +1373,11 @@
           list.hidden = !list.children.length; empty.hidden = !!list.children.length;
           empty.textContent = "No notifications yet.";
           more.hidden = !next; more.textContent = "Load more";
-        } catch (e) { showError(e); more.textContent = "Retry"; if (!list.children.length) empty.textContent = "Could not load notifications. Select Refresh to try again."; }
-        finally { busy = false; refresh.disabled = more.disabled = all.disabled = false; }
+        } catch (e) { if (!automatic) showError(e); more.textContent = "Retry"; if (!list.children.length) empty.textContent = "Could not load notifications. Select Refresh to try again."; }
+        finally {
+          busy = false; refresh.disabled = more.disabled = all.disabled = false;
+          if (pendingLive && section.isConnected) { pendingLive = false; load(true, true); }
+        }
       }
       refresh.addEventListener("click", () => { load(true); refreshUnread(); });
       more.addEventListener("click", () => load(false));
@@ -1337,6 +1389,9 @@
         finally { busy = false; all.disabled = refresh.disabled = more.disabled = false; }
         await load(true); refreshUnread();
       });
+      livePage = resources => {
+        if (section.isConnected && (resources.has("notifications") || resources.has("all"))) load(true, true);
+      };
       await load(true);
     }
 
@@ -1359,105 +1414,149 @@
         h("div", { className: "mbub" },
           m.text ? h("div", { textContent: m.text }) : null,
           m.media ? mediaEl(m.media) : null),
-        h("div", { className: "mtime", textContent: timeAgo(m.createdAt) }));
+        h("div", { className: "mtime" },
+          h("span", { textContent: timeAgo(m.createdAt) }),
+          m.fromMe ? h("span", { className: "message-status", textContent: m.readAt ? "✓✓ Read" : "✓ Sent" }) : null));
     }
 
     // otherId = null: only the list of conversations; otherwise the conversation with that user.
-    // Real time = polling: the open chat asks for new messages every 3 s, the list every 10 s.
+    // SSE notifie le navigateur ; les données sont relues via les API protégées.
     async function pageMessages(main, otherId) {
       const convBox = h("div", { className: "card" });
       const threadBox = h("div", { className: "card thread-card" });
       main.append(h("h1", { className: "page-title", textContent: "Messages" }), h("div", { className: "msgs" + (otherId ? " thread-open" : "") }, convBox, threadBox));
-
-      const convRow = (r) => {
+      const convRow = r => {
         const prev = r.last.text || (r.last.mediaKind === "video" ? "🎥 Video" : "📷 Photo");
         return h("a", { href: "#/messages/" + r.other._id, className: "conv" + (String(r.other._id) === String(otherId) ? " on" : "") },
-          avatar(r.other, 36),
-          h("div", { className: "grow" },
+          avatar(r.other, 36), h("div", { className: "grow" },
             h("div", { className: "name", textContent: r.other.username }),
             h("div", { className: "muted ellipsis", textContent: (r.last.fromMe ? "You: " : "") + prev })),
           r.unread ? h("span", { className: "badge", textContent: r.unread }) : null);
       };
+      let convBusy = false, convPending = false;
       async function loadConvs() {
+        if (!convBox.isConnected) return;
+        if (convBusy) { convPending = true; return; }
+        convBusy = true;
         try {
           const rows = await api("/api/conversations");
           if (!convBox.isConnected) return;
           const entries = rows.length ? rows.map(convRow) : [
-            h("p", { className: "muted", textContent: "No conversations yet. Open a profile and click Message." })
-          ];
-          // Spread the array into DOM nodes. Passing it directly creates a string of URLs.
+            h("p", { className: "muted", textContent: "No conversations yet. Open a profile and click Message." })];
           convBox.replaceChildren(h("h3", { textContent: "Conversations" }), ...entries);
         } catch (e) {
           if (convBox.isConnected && !convBox.children.length) {
-            convBox.append(h("h3", { textContent: "Conversations" }),
-              h("p", { className: "muted", textContent: "Unable to load conversations. Retrying…" }));
+            convBox.append(h("h3", { textContent: "Conversations" }), h("p", { className: "muted", textContent: "Unable to load conversations. Retrying…" }));
           }
+        } finally {
+          convBusy = false;
+          if (convPending && convBox.isConnected) { convPending = false; loadConvs(); }
         }
       }
-      await loadConvs();
-      if (!main.isConnected) return;
-      const convTimer = setInterval(() => {
-        if (!convBox.isConnected) return clearInterval(convTimer);
-        loadConvs();
-      }, 10000);
-
+      let refreshThread = null;
+      livePage = resources => {
+        if (main.isConnected && (resources.has("messages") || resources.has("all"))) {
+          loadConvs();
+          if (refreshThread) refreshThread();
+        }
+      };
+      loadConvs();
       if (!otherId) {
         threadBox.append(h("p", { className: "muted center", textContent: "Select a conversation, or open someone's profile and click Message." }));
         return;
       }
-
-      const d = await api("/api/messages/" + otherId);
-      if (!main.isConnected) return;
+      const endpoint = "/api/messages/" + otherId;
       const log = h("div", { className: "log" });
-      const seen = new Set();
-      let last = null;
-      const addMsg = (m) => {
-        if (seen.has(m._id)) return false;
-        seen.add(m._id); last = m.createdAt;
-        log.append(messageRow(m));
-        return true;
-      };
-      d.messages.forEach(addMsg);
-
-      const input = h("input", { type: "text", placeholder: "Write a message…", maxLength: 1000 });
+      const older = h("button", { className: "btn light small message-history", type: "button", textContent: "Load older messages", hidden: true });
+      const empty = h("p", { className: "muted center", textContent: "No messages yet. Say hello!", hidden: true });
+      const history = h("div", { className: "message-list" });
+      log.append(older, empty, history);
+      const rows = new Map();
+      let hasOlder = false, pending = false, busy = false, sending = false, hasFetched = false;
+      const sortRows = () => [...rows.values()].sort((a,b) =>
+        a.data.createdAt.localeCompare(b.data.createdAt) || a.data._id.localeCompare(b.data._id));
+      function merge(items) {
+        for (const m of items) {
+          const entry = rows.get(m._id);
+          if (entry) {
+            const readAt = m.readAt || entry.data.readAt;
+            entry.data = { ...m, readAt };
+            const status = entry.node.querySelector(".message-status");
+            if (status) status.textContent = readAt ? "✓✓ Read" : "✓ Sent";
+          } else rows.set(m._id, { data: m, node: messageRow(m) });
+        }
+        const ordered = sortRows();
+        for (let i=0; i<ordered.length; i++) {
+          if (history.children[i] !== ordered[i].node) history.insertBefore(ordered[i].node, history.children[i] || null);
+        }
+        empty.hidden = !!rows.size || !hasFetched;
+        older.hidden = !hasOlder;
+      }
+      function nearBottom() { return log.scrollHeight - log.scrollTop - log.clientHeight < 100; }
+      async function fetchThread(previous = false) {
+        if (!main.isConnected) return;
+        if (busy) { if (!previous) pending = true; return; }
+        const first = previous ? sortRows()[0]?.data._id : null;
+        if (previous && !first) return;
+        busy = true; older.disabled = true;
+        if (previous) older.textContent = "Loading…";
+        const keepBottom = !previous && nearBottom();
+        const oldHeight = log.scrollHeight, oldTop = log.scrollTop;
+        try {
+          const data = await api(endpoint + (previous ? "?before=" + encodeURIComponent(first) : ""));
+          if (!main.isConnected) return;
+          // Après une longue coupure, ne pas juxtaposer deux fenêtres sans
+          // intersection : repartir des messages récents et garder l'historique accessible.
+          if (!previous && rows.size && data.messages.length && !data.messages.some(m => rows.has(m._id))) {
+            // Une requête ancienne peut précéder le dernier message envoyé ici.
+            const newest = sortRows().at(-1)?.data;
+            const fetchedLast = data.messages.at(-1);
+            if (newest && (newest.createdAt > fetchedLast.createdAt ||
+              (newest.createdAt === fetchedLast.createdAt && newest._id > fetchedLast._id))) { pending = true; return; }
+            rows.clear(); history.replaceChildren(); hasOlder = data.hasOlder;
+          }
+          if (previous || !hasFetched || !rows.size) hasOlder = data.hasOlder;
+          hasFetched = true;
+          if (!threadBox.querySelector(".chat-partner")) {
+            threadBox.prepend(h("div", { className: "post-head chat-partner" }, avatar(data.other, 36), profileLink(data.other._id, data.other.username)));
+          }
+          merge(data.messages);
+          if (previous) log.scrollTop = oldTop + log.scrollHeight - oldHeight;
+          else if (keepBottom || !oldHeight) log.scrollTop = log.scrollHeight;
+          refreshUnread(); loadConvs();
+        } catch (e) {
+          if (main.isConnected && (previous || !hasFetched)) showError(e);
+        } finally {
+          busy = false; older.disabled = false; older.textContent = "Load older messages";
+          if (pending && main.isConnected) { pending = false; fetchThread(); }
+        }
+      }
+      refreshThread = () => fetchThread();
+      older.addEventListener("click", () => fetchThread(true));
+      const input = h("input", { type: "text", placeholder: "Write a message…", maxLength: 1000, ariaLabel: "Write a message" });
       const picker = mediaPicker();
-      const form = h("form", {},
-        picker.el,
-        h("div", { className: "sendrow" }, input, h("button", { className: "btn", type: "submit", textContent: "Send" })));
-      form.addEventListener("submit", async (ev) => {
+      const sendButton = h("button", { className: "btn", type: "submit", textContent: "Send" });
+      const form = h("form", {}, picker.el, h("div", { className: "sendrow" }, input, sendButton));
+      form.addEventListener("submit", async ev => {
         ev.preventDefault();
+        if (sending || !hasFetched) return;
         if (picker.uploading()) return showError(new Error("Please wait for the upload to finish"));
-        const text = input.value.trim();
-        const mediaId = picker.fileId();
+        const text = input.value.trim(), mediaId = picker.fileId();
         if (!text && !mediaId) return;
+        sending = true; sendButton.disabled = true;
         try {
           const m = await send("/api/messages", { to: otherId, text, mediaId });
-          input.value = ""; picker.reset();
-          addMsg(m);
+          if (!main.isConnected) return;
+          if (input.value.trim() === text) input.value = "";
+          if (picker.fileId() === mediaId) picker.reset();
+          if (!rows.has(m._id)) merge([m]);
           log.scrollTop = log.scrollHeight;
-          loadConvs();
-        } catch (e) { showError(e); }
+          loadConvs(); fetchThread();
+        } catch (e) { if (main.isConnected) showError(e); }
+        finally { sending = false; sendButton.disabled = false; }
       });
-
-      threadBox.append(
-        h("div", { className: "post-head" }, avatar(d.other, 36), profileLink(d.other._id, d.other.username)),
-        log, form);
-      log.scrollTop = log.scrollHeight;
-      refreshUnread();
-
-      const chatTimer = setInterval(async () => {
-        if (!log.isConnected) return clearInterval(chatTimer);
-        try {
-          const r = await api("/api/messages/" + otherId + (last ? "?after=" + encodeURIComponent(last) : ""));
-          const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-          let added = false;
-          r.messages.forEach((m) => { if (addMsg(m)) added = true; });
-          if (added) {
-            if (nearBottom) log.scrollTop = log.scrollHeight;
-            loadConvs(); refreshUnread();
-          }
-        } catch (e) { /* retry at the next tick */ }
-      }, 3000);
+      threadBox.append(log, form);
+      await fetchThread();
     }
 
     // ---------- account settings ----------
@@ -1635,6 +1734,7 @@
       const [rawPath, query] = location.hash.slice(1).split("?");
       const path = rawPath || "/";
       const params = new URLSearchParams(query || "");
+      livePage = null;
       const main = h("div");
       $("main").replaceChildren(main);
       currentList = null;
@@ -1677,6 +1777,7 @@
       authRevision++;
       state.me = null; state.meUser = null; currentList = null; unreadCount = notificationCount = 0; unreadVersion++;
       clearInterval(unreadTimer);
+      stopLive();
       $("main").replaceChildren(); $("left").replaceChildren(); $("right").replaceChildren();
       $("layout").hidden = true; $("who").hidden = true; $("search").hidden = true; $("auth").hidden = false;
       authError(msg, success);
@@ -1690,7 +1791,14 @@
       $("whoName").textContent = user.username; $("who").hidden = false;
       authError("");
       clearInterval(unreadTimer);
-      unreadTimer = setInterval(refreshUnread, 10000);
+      startLive();
+      lastFallback = Date.now();
+      // Repli sans SSE, et resynchronisation périodique même lorsque le flux est ouvert.
+      unreadTimer = setInterval(() => {
+        if (!liveConnected || Date.now() - lastFallback >= 30000) {
+          lastFallback = Date.now(); updateLive("all");
+        }
+      }, 5000);
       route(); // Preserve a direct link, including an Explore hashtag, after refresh.
     }
 

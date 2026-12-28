@@ -35,6 +35,27 @@ app.use("/avatars", express.static(path.join(__dirname, "assets", "avatars"), { 
 
 const client = new MongoClient(URI);
 let users, posts, sessions, messages, mediaFiles, bucket, likes, comments, notifications, bookmarks;
+// SSE : un flux par onglet, évènements sans contenu privé (simple invalidation).
+const liveClients = new Map();
+const LIVE_PER_USER = 8;
+const LIVE_TOTAL = 500;
+let liveTotal = 0;
+function liveWrite(client, event, data) {
+  if (client.res.destroyed || client.res.writableEnded) return client.close();
+  try {
+    // Un onglet trop lent ne doit pas accumuler une file sans limite.
+    if (!client.res.write("event: " + event + "\ndata: " + JSON.stringify(data) + "\n\n")) client.close();
+  } catch (_) { client.close(); }
+}
+function publishLive(userId, resource) {
+  for (const c of [...(liveClients.get(String(userId)) || [])]) {
+    if (c.expiresAt <= Date.now()) c.expire();
+    else liveWrite(c, "update", { resource });
+  }
+}
+function closeLiveSessions(userId, predicate) {
+  for (const c of [...(liveClients.get(String(userId)) || [])]) if (predicate(c)) c.expire();
+}
 let DUMMY_HASH; // sert à garder le même temps de réponse quand l'utilisateur n'existe pas
 
 // =====================================================================
@@ -108,13 +129,22 @@ async function notify(type, recipientId, actorId, eventKey, postId) {
   try {
     const doc = { type, recipientId, actorId, eventKey, createdAt: new Date(), readAt: null };
     if (postId) doc.postId = postId;
-    await notifications.updateOne({ eventKey }, { $setOnInsert: doc }, { upsert: true });
+    const result = await notifications.updateOne({ eventKey }, { $setOnInsert: doc }, { upsert: true });
+    if (result.upsertedCount) publishLive(recipientId, "notifications");
   } catch (e) {
     if (e.code !== 11000) console.error("Notification write:", e.message);
   }
 }
 async function clearNotifications(filter) {
-  try { await notifications.deleteMany(filter); }
+  try {
+    let recipients = [];
+    if (liveTotal) {
+      try { recipients = await notifications.distinct("recipientId", filter); }
+      catch (e) { console.error("Notification event lookup:", e.message); }
+    }
+    const deleted = await notifications.deleteMany(filter);
+    if (deleted.deletedCount) for (const id of recipients) publishLive(id, "notifications");
+  }
   catch (e) { console.error("Notification cleanup:", e.message); }
 }
 
@@ -267,7 +297,10 @@ function clearSessionCookie(res) {
 
 async function endSession(req, res) {
   const token = parseCookies(req.headers.cookie).sid;
-  if (token) await sessions.deleteOne({ tokenHash: sha256(token) });
+  if (token) {
+    const ended = await sessions.findOneAndDelete({ tokenHash: sha256(token) });
+    if (ended) closeLiveSessions(ended.userId, c => c.id === String(ended._id));
+  }
   clearSessionCookie(res);
 }
 
@@ -409,6 +442,54 @@ app.get("/api/auth/me", requireAuth, (req, res) =>
 // =====================================================================
 app.use("/api", requireAuth);
 
+// Flux authentifié par le même cookie HttpOnly que les requêtes HTTP.
+app.get("/api/events", (req, res) => {
+  const key = String(req.user._id);
+  const group = liveClients.get(key) || new Set();
+  if (group.size >= LIVE_PER_USER || liveTotal >= LIVE_TOTAL) {
+    return res.status(429).json({ error: "Too many live connections. Automatic refresh remains available." });
+  }
+  res.status(200).set({
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-store, no-transform",
+    "X-Accel-Buffering": "no"
+  });
+  res.flushHeaders();
+  let closed = false, checking = false, heartbeat;
+  const c = {
+    id: String(req.session._id), version: credentialVersion(req.session),
+    expiresAt: req.session.expiresAt.getTime(), res,
+    close() {
+      if (closed) return;
+      closed = true; clearInterval(heartbeat);
+      group.delete(c); liveTotal--;
+      if (!group.size) liveClients.delete(key);
+      if (!res.writableEnded && !res.destroyed) res.end();
+    },
+    expire() {
+      if (!closed) liveWrite(c, "session-expired", {});
+      c.close();
+    }
+  };
+  group.add(c); liveClients.set(key, group); liveTotal++;
+  res.on("close", c.close);
+  res.on("error", c.close);
+  heartbeat = setInterval(async () => {
+    if (closed || checking) return;
+    checking = true;
+    try {
+      const current = await sessions.findOne({ _id: req.session._id, expiresAt: { $gt: new Date() } });
+      const user = current && await users.findOne({ _id: req.user._id }, { projection: { credentialVersion: 1 } });
+      if (closed) return;
+      if (!current || !user || credentialVersion(user) !== credentialVersion(current)) return c.expire();
+      if (!res.write(": heartbeat\n\n")) c.close();
+    } catch (_) { c.close(); }
+    finally { checking = false; }
+  }, 15000);
+  liveWrite(c, "ready", {});
+});
+
+
 // Parametres du compte : aucune information privee d'un autre utilisateur.
 app.get("/api/account/sessions", wrap(async (req, res) => {
   const filter = { userId: req.user._id, credentialVersion: credentialVersion(req.user), expiresAt: { $gt: new Date() } };
@@ -429,6 +510,8 @@ app.delete("/api/account/sessions/others", wrap(async (req, res) => {
     userId: req.user._id, _id: { $ne: req.session._id },
     credentialVersion: credentialVersion(req.user), expiresAt: { $gt: new Date() },
   });
+  if (result.deletedCount) closeLiveSessions(req.user._id,
+    c => c.id !== String(req.session._id) && c.version === credentialVersion(req.user));
   res.json({ revoked: result.deletedCount });
 }));
 
@@ -464,6 +547,7 @@ app.patch("/api/account/password", wrap(async (req, res) => {
   // Le nettoyage est secondaire, y compris si une connexion tardive cree un ancien jeton.
   try { await sessions.deleteMany({ userId: req.user._id, credentialVersion: credentialVersion(req.user) }); }
   catch (e) { console.error("Old session cleanup:", e.message); }
+  closeLiveSessions(req.user._id, c => c.version === credentialVersion(req.user));
   clearSessionCookie(res);
   res.setHeader("Cache-Control", "no-store");
   res.json({ ok: true });
@@ -633,10 +717,12 @@ app.patch("/api/notifications/:id/read", wrap(async (req, res) => {
   const result = await notifications.updateOne({ ...filter, readAt: null }, { $set: { readAt: new Date() } });
   if (!result.matchedCount && !await notifications.findOne(filter, { projection: { _id: 1 } }))
     return res.status(404).json({ error: "Notification not found" });
+  if (result.modifiedCount) publishLive(req.user._id, "notifications");
   res.json({ ok: true });
 }));
 app.post("/api/notifications/read-all", wrap(async (req, res) => {
   const result = await notifications.updateMany({ recipientId: req.user._id, readAt: null }, { $set: { readAt: new Date() } });
+  if (result.modifiedCount) publishLive(req.user._id, "notifications");
   res.json({ ok: true, updated: result.modifiedCount });
 }));
 
@@ -1423,34 +1509,50 @@ app.get(
   })
 );
 
-// Conversation avec un utilisateur. ?after=<date ISO> ne renvoie que les nouveaux messages.
-// Ouvrir la conversation marque comme lus les messages reçus.
-app.get(
-  "/api/messages/:userId",
-  wrap(async (req, res) => {
-    const otherId = oid(req.params.userId);
-    if (!otherId) return res.status(400).json({ error: "Invalid id" });
-    const other = await users.findOne({ _id: otherId }, { projection: { username: 1, avatarFileId: 1, gender: 1, demoAvatar: 1 } });
-    if (!other) return res.status(404).json({ error: "User not found" });
-
-    const key = conversationKey(req.user._id, otherId);
-    const filter = { conversationKey: key };
-    const after = req.query.after ? new Date(String(req.query.after)) : null;
-    let list;
-    if (after && !isNaN(after)) {
-      filter.createdAt = { $gte: after };
-      list = await messages.find(filter).sort({ createdAt: 1, _id: 1 }).limit(100).toArray();
-    } else {
-      list = await messages.find(filter).sort({ createdAt: -1, _id: -1 }).limit(50).toArray();
-      list.reverse();
+// Conversation : 50 messages récents ou antérieurs (curseur date + ObjectId).
+// Le paramètre after historique reste compatible. Le chargement d'historique ne
+// marque pas de nouveaux messages comme lus.
+app.get("/api/messages/:userId", wrap(async (req, res) => {
+  const otherId = oid(req.params.userId);
+  if (!otherId || otherId.equals(req.user._id)) return res.status(400).json({ error: "Invalid id" });
+  const other = await users.findOne({ _id: otherId }, { projection: { username: 1, avatarFileId: 1, gender: 1, demoAvatar: 1 } });
+  if (!other) return res.status(404).json({ error: "User not found" });
+  const key = conversationKey(req.user._id, otherId);
+  const filter = { conversationKey: key };
+  const before = req.query.before;
+  const after = req.query.after !== undefined ? new Date(String(req.query.after)) : null;
+  if (before !== undefined && req.query.after !== undefined) return res.status(400).json({ error: "Choose one message cursor" });
+  if (before !== undefined) {
+    const id = oid(before);
+    const anchor = id && await messages.findOne({ _id: id, conversationKey: key }, { projection: { createdAt: 1 } });
+    if (!anchor) return res.status(400).json({ error: "Invalid message cursor" });
+    filter.$or = [{ createdAt: { $lt: anchor.createdAt } }, { createdAt: anchor.createdAt, _id: { $lt: anchor._id } }];
+  }
+  if (after && isNaN(after.getTime())) return res.status(400).json({ error: "Invalid message date" });
+  if (after) filter.createdAt = { $gte: after };
+  const size = after ? 100 : 50;
+  const sort = after ? { createdAt: 1, _id: 1 } : { createdAt: -1, _id: -1 };
+  const found = await messages.find(filter).sort(sort).limit(size + 1).toArray();
+  const list = found.slice(0, size);
+  if (!after) list.reverse();
+  // L'ouverture marque la conversation lue jusqu'au dernier message effectivement
+  // récupéré, pas un éventuel nouveau message arrivé après la requête.
+  if (before === undefined && list.length) {
+    const last = list[list.length - 1];
+    const readAt = new Date();
+    const result = await messages.updateMany({
+      conversationKey: key, recipientId: req.user._id, readAt: null,
+      $or: [{ createdAt: { $lt: last.createdAt } }, { createdAt: last.createdAt, _id: { $lte: last._id } }]
+    }, { $set: { readAt } });
+    if (result.modifiedCount) {
+      for (const m of list) if (m.recipientId.equals(req.user._id) && !m.readAt) m.readAt = readAt;
+      publishLive(otherId, "messages");
+      publishLive(req.user._id, "messages");
     }
-    await messages.updateMany(
-      { conversationKey: key, recipientId: req.user._id, readAt: null },
-      { $set: { readAt: new Date() } }
-    );
-    res.json({ other: publicAvatar(other), messages: list.map((m) => messageView(m, req.user)) });
-  })
-);
+  }
+  res.json({ other: publicAvatar(other), messages: list.map(m => messageView(m, req.user)),
+    hasOlder: !after && found.length > size });
+}));
 
 // Envoyer un message (texte et/ou une photo/vidéo déjà envoyée via /api/media)
 app.post(
@@ -1485,6 +1587,8 @@ app.post(
       if (dbValidationError(e, res)) return;
       throw e;
     }
+    publishLive(to, "messages");
+    publishLive(req.user._id, "messages");
     res.status(201).json(messageView(doc, req.user));
   })
 );
