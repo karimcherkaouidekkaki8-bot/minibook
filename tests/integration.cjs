@@ -221,6 +221,88 @@ async function main() {
       assert.equal(s.commentsCount, 0);
     });
 
+    await check("Publications : edition, hashtags, media et autorisations", async () => {
+      const id = (await request(a, "POST", "/api/posts", { content: "Avant", tags: "test" }, 201))._id;
+      const route = "/api/posts/" + id;
+      const old = await request(a, "GET", route);
+      await request(b, "PATCH", route, { content: "Intrusion", tags: "x" }, 404);
+      await request(a, "PATCH", route, { content: " ", tags: "" }, 400);
+      await request(a, "PATCH", route, { content: "x".repeat(501), tags: "" }, 400);
+      await request(a, "PATCH", route, { content: "Valide", tags: "a,b,c,d,e,f" }, 400);
+      await request(a, "PATCH", route, { content: "Valide", tags: "a b" }, 400);
+      const changed = await request(a, "PATCH", route, { content: "Apres", tags: "#Tech, tech, MongoDB", authorId: bob });
+      assert.equal(changed.content, "Apres");
+      assert.deepEqual(changed.tags, ["tech", "mongodb"]);
+      assert.ok(changed.editedAt);
+      const after = await request(b, "GET", route);
+      assert.equal(after.author._id, alice);
+      assert.equal(after.createdAt, old.createdAt);
+      assert.equal(after.canDelete, false);
+      assert.equal(after.content, "Apres");
+      assert.ok(after.editedAt);
+      assert.equal((await request(b, "GET", "/api/posts/search?tag=tech")).items[0]._id, id);
+      assert.equal((await request(a, "GET", "/api/posts/search?tag=test")).items.length, 0);
+      await request(a, "DELETE", route);
+      await request(b, "GET", route, undefined, 404);
+      // Une publication media-only peut rester sans texte et conserve son fichier.
+      const mediaId = (await request(a, "POST", "/api/media?name=test.png", png, 201, true)).fileId;
+      const mediaPost = (await request(a, "POST", "/api/posts", { content: "Legende", tags: "", mediaId }, 201))._id;
+      await request(a, "PATCH", "/api/posts/" + mediaPost, { content: "", tags: "" });
+      assert.equal((await request(b, "GET", "/api/posts/" + mediaPost)).media.fileId, mediaId);
+      assert.deepEqual(await request(b, "GET", "/api/media/" + mediaId), png);
+      await request(a, "DELETE", "/api/posts/" + mediaPost);
+      await request(b, "GET", "/api/media/" + mediaId, undefined, 404);
+    });
+
+    await check("Notifications : destinataires, lectures, pagination et nettoyage", async () => {
+      const count = async s => (await request(s, "GET", "/api/notifications/unread")).count;
+      const notices = async s => (await request(s, "GET", "/api/notifications")).items;
+      await request({}, "GET", "/api/notifications", undefined, 401);
+      assert.equal(await count(a), 0); // La suppression du post précédent a nettoyé ses notifications.
+      assert.equal(await count(b), 0);
+      const id = (await request(a, "POST", "/api/posts", { content: "Notifications", tags: "" }, 201))._id;
+      const route = "/api/posts/" + id;
+      await request(a, "POST", route + "/like");
+      await request(a, "POST", route + "/comments", { text: "Mon commentaire" }, 201);
+      assert.equal(await count(a), 0, "Pas de notification a soi-meme");
+      await request(b, "POST", "/api/users/" + alice + "/follow");
+      await request(b, "POST", route + "/like");
+      const commentId = (await request(b, "POST", route + "/comments", { text: "Bonjour" }, 201))._id;
+      assert.equal(await count(a), 3);
+      assert.equal(await count(b), 0);
+      assert.equal(await count(c), 0);
+      const list = await notices(a);
+      assert.deepEqual(new Set(list.map(n => n.type)), new Set(["follow", "like", "comment"]));
+      assert.ok(list.every(n => n.actor._id === bob && n.actor.avatarKey === "male" && !("gender" in n.actor)));
+      const notification = list.find(n => n.type === "comment");
+      assert.equal(notification.postId, id);
+      await request(c, "PATCH", "/api/notifications/" + notification._id + "/read", undefined, 404);
+      await request(c, "POST", "/api/notifications/read-all", {});
+      assert.equal(await count(a), 3);
+      await request(a, "PATCH", "/api/notifications/" + notification._id + "/read");
+      await request(a, "PATCH", "/api/notifications/" + notification._id + "/read");
+      assert.equal(await count(a), 2);
+      assert.ok((await notices(a)).find(n => n._id === notification._id).readAt);
+      await request(a, "POST", "/api/notifications/read-all", {});
+      assert.equal(await count(a), 0);
+      await request(b, "POST", route + "/like"); // unlike
+      await request(b, "POST", "/api/users/" + alice + "/follow"); // unfollow
+      await request(b, "DELETE", route + "/comments/" + commentId);
+      assert.equal((await notices(a)).length, 0);
+      // Plus de 20 événements : chaque page est stable, sans doublon.
+      for (let i = 0; i < 22; i++) await request(b, "POST", route + "/comments", { text: "Message " + i }, 201);
+      const page1 = await request(a, "GET", "/api/notifications");
+      const page2 = await request(a, "GET", "/api/notifications?before=" + page1.next);
+      assert.equal(page1.items.length, 20);
+      assert.equal(page2.items.length, 2);
+      assert.equal(page2.next, null);
+      assert.equal(new Set([...page1.items, ...page2.items].map(n => n._id)).size, 22);
+      assert.equal(await count(a), 22);
+      await request(a, "DELETE", route);
+      assert.equal(await count(a), 0);
+      assert.equal((await notices(a)).length, 0);
+    });
+
     await check("GridFS : ajout, lecture, remplacement et retrait de photo", async () => {
       const route = "/api/users/me/avatar";
       await request(a, "PUT", route, Buffer.from("not an image"), 400, true);
@@ -273,8 +355,13 @@ async function main() {
       assert.ok((await db.collection("likes").indexes()).some(i => i.unique && i.key.postId === 1 && i.key.userId === 1));
       assert.ok((await db.collection("sessions").indexes()).some(i => i.key.expiresAt === 1 && i.expireAfterSeconds === 0));
       await assert.rejects(db.collection("comments").insertOne({ text: "Invalide" }), e => e.code === 121);
+      const noticeIndexes = await db.collection("notifications").indexes();
+      assert.ok(noticeIndexes.some(i => i.unique && i.key.eventKey === 1));
+      assert.ok(noticeIndexes.some(i => i.key.recipientId === 1 && i.key._id === -1));
+      assert.ok(noticeIndexes.some(i => i.key.recipientId === 1 && i.key.readAt === 1));
+      await assert.rejects(db.collection("notifications").insertOne({ type: "invalid" }), e => e.code === 121);
     });
-    console.log("\nRESULTAT : " + passed + "/10 groupes de tests reussis.");
+    console.log("\nRESULTAT : " + passed + "/12 groupes de tests reussis.");
   } finally {
     try {
       if (child) {

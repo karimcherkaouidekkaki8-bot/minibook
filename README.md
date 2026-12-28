@@ -69,7 +69,7 @@ photos/vidéos, fichier lourd non versionné), puis commit des fichiers `db-expo
 | `set-passwords.js` | Donne un mot de passe aux comptes de test |
 | `export-db.js` / `import-db.js` | Export et import JSON de la base |
 
-Collections : `users`, `posts`, `likes`, `comments`, `messages`, `sessions`, `media.files`, `media.chunks`.
+Collections : `users`, `posts`, `likes`, `comments`, `messages`, `notifications`, `sessions`, `media.files`, `media.chunks`.
 
 ## Fonctionnalités
 
@@ -172,6 +172,20 @@ Lancer `npm run setup-db` avant la première utilisation pour mettre à jour le 
 
 Les nouveaux fichiers GridFS enregistrent leur type MIME dans `metadata.contentType`. La lecture accepte aussi l’ancien champ `contentType` pour préserver les photos et vidéos déjà présentes. Le passage au pilote 7 ne nécessite donc pas de réécriture des fichiers GridFS existants.
 
+## Publications modifiables et notifications
+
+- `PATCH /api/posts/:id` : le propriétaire modifie le texte (500 caractères) et les hashtags (5 maximum, normalisés, dédupliqués). Le filtre MongoDB inclut `authorId`. L'opération met à jour `editedAt` sans remplacer le média GridFS, les compteurs ou la date de publication.
+- `GET /api/posts/:id` : lien direct vers une publication (route `#/post/:id`).
+- Les nouveaux likes, commentaires et abonnements génèrent une notification pour le destinataire, jamais pour soi-même. Les notifications de likes retirés, commentaires supprimés, abonnements annulés et publications supprimées sont nettoyées.
+- `GET /api/notifications?before=<id>` : liste privée, pagination par curseur ObjectId (20 éléments), jointure avec les utilisateurs et avatars.
+- `GET /api/notifications/unread` : compteur privé ; actualisation côté navigateur toutes les 10 secondes.
+- `PATCH /api/notifications/:id/read` : marquer une notification lue (idempotent), uniquement par le destinataire.
+- `POST /api/notifications/read-all` : marquer toutes ses notifications lues.
+
+La collection `notifications` utilise un schéma JSON et quatre index : clé d'événement unique, destinataire + identifiant descendant, destinataire + statut de lecture, et identifiant de publication pour le nettoyage. Lancer `npm run setup-db` avant de redémarrer après la mise à jour. Les événements anciens ne sont pas reconstitués. Le polling n'est pas du temps réel WebSocket. Les actions et les notifications sont écrites séparément (compatible MongoDB standalone) ; une interruption ou une écriture secondaire défaillante peut nécessiter une réconciliation ultérieure. Les erreurs de notification sont journalisées sans faire échouer une interaction déjà enregistrée.
+
+Le flux de publications protège aussi les requêtes de pagination contre les doubles clics, ne fait avancer la page qu'après une réponse réussie et propose de réessayer en cas d'erreur.
+
 ## Tests d'intégration locaux
 
 Avec MongoDB local démarré et les dépendances installées, lancer :
@@ -180,9 +194,9 @@ Avec MongoDB local démarré et les dépendances installées, lancer :
 npm test
 ```
 
-Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée trois utilisateurs fictifs, exécute dix groupes de tests API et MongoDB, puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
+Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée trois utilisateurs fictifs, exécute douze groupes de tests API et MongoDB, puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
 
-Les vérifications couvrent l'authentification, le profil, les hashtags et leur pagination, les likes et commentaires, les agrégations statistiques, les photos GridFS, la messagerie privée, les index et la validation MongoDB. Elles ne remplacent pas les tests visuels du navigateur ni un audit de sécurité complet.
+Les vérifications couvrent l'authentification, le profil, les hashtags et leur pagination, les likes et commentaires, les agrégations statistiques, les photos GridFS, la messagerie privée, les index, la validation MongoDB, l'édition des publications et la confidentialité des notifications. Elles ne remplacent pas les tests visuels du navigateur ni un audit de sécurité complet.
 
 ## Travailler à plusieurs avec Git
 

@@ -40,6 +40,7 @@ const postsValidator = {
     required: ["authorId", "content", "createdAt"],
     properties: {
       authorId: { bsonType: "objectId" },
+      editedAt: { bsonType: "date" },
       content: { bsonType: "string", maxLength: 500 }, // peut être vide si le post contient une photo/vidéo
       tags: { bsonType: "array", items: { bsonType: "string" } },
       likesCount: { bsonType: ["int", "long", "double"], minimum: 0 },
@@ -73,6 +74,26 @@ const commentsValidator = {
       createdAt: { bsonType: "date" },
       editedAt: { bsonType: "date" },
     },
+  },
+};
+
+const notificationsValidator = {
+  $jsonSchema: {
+    bsonType: "object",
+    required: ["type", "recipientId", "actorId", "eventKey", "createdAt", "readAt"],
+    properties: {
+      type: { enum: ["follow", "like", "comment"] },
+      recipientId: { bsonType: "objectId" },
+      actorId: { bsonType: "objectId" },
+      postId: { bsonType: "objectId" },
+      eventKey: { bsonType: "string", maxLength: 128 },
+      createdAt: { bsonType: "date" },
+      readAt: { bsonType: ["date", "null"] },
+    },
+    oneOf: [
+      { properties: { type: { enum: ["follow"] } } },
+      { required: ["postId"], properties: { type: { enum: ["like", "comment"] } } },
+    ],
   },
 };
 
@@ -135,6 +156,15 @@ console.log("posts: hashtag search index ready");
   await m.createIndex({ recipientId: 1, readAt: 1 });
   await m.createIndex({ senderId: 1, createdAt: -1 });
   console.log("messages: 3 indexes ready");
+
+  if (existing.includes("notifications")) await db.command({ collMod: "notifications", validator: notificationsValidator });
+  else await db.createCollection("notifications", { validator: notificationsValidator });
+  const n = db.collection("notifications");
+  await n.createIndex({ eventKey: 1 }, { unique: true });
+  await n.createIndex({ recipientId: 1, _id: -1 });
+  await n.createIndex({ recipientId: 1, readAt: 1 });
+  await n.createIndex({ postId: 1 });
+  console.log("notifications: validator + 4 indexes ready");
 
   // GridFS crée media.files / media.chunks tout seul au premier envoi ; on prépare ses index
   await db.collection("media.files").createIndex({ filename: 1, uploadDate: 1 });

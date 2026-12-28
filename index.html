@@ -136,6 +136,22 @@
     .cform { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
     .cform input { flex: 1; min-width: 0; border-radius: 24px; padding: 9px 12px; }
 
+    .post-tools { display: flex; gap: 6px; align-items: center; margin-left: auto; flex: none; }
+    .post-edit { margin-top: 15px; }
+    .post-edit textarea, .post-edit input { width: 100%; }
+    .post-edit textarea { resize: vertical; }
+    .post-edit .mini { flex-wrap: wrap; }
+    .page-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 16px; }
+    .page-actions .page-title { margin: 0; flex: 1; }
+    .notification-row { display: flex; gap: 12px; align-items: center; padding: 14px; border-bottom: 1px solid var(--line); border-radius: 12px; }
+    .notification-row:last-child { border-bottom: 0; }
+    .notification-row.unread { background: var(--accent-soft); }
+    .notification-row .notification-link { color: var(--ink); min-width: 0; overflow-wrap: anywhere; }
+    .notification-row .muted { display: block; margin-top: 3px; }
+    .notification-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+    .notification-row .btn { flex: none; }
+    @media (max-width: 480px) { .notification-row { flex-wrap: wrap; } .notification-row .notification-link { flex-basis: calc(100% - 62px); } .notification-row .btn { margin-left: auto; } }
+
     /* Explore and community statistics */
     .explore-head h2, .analytics-title { margin: 0 0 6px; font-size: 25px; line-height: 1.2; letter-spacing: -.6px; color: var(--ink); }
     .explore-head .muted { margin: 0 0 12px; }
@@ -221,8 +237,9 @@
       #layout, #layout.wide { display: block; padding: 0 16px 124px; margin: 18px auto; }
       #left { position: fixed; top: auto; bottom: 0; left: 0; right: 0; z-index: 6; background: var(--surface); border-top: 1px solid var(--line); padding: 5px 10px max(5px, env(safe-area-inset-bottom)); box-shadow: var(--shadow); }
       #left .account-card { display: none; }
-      #left .nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; border: 0; box-shadow: none; margin: 0; padding: 0; }
-      .nav a { justify-content: center; min-height: 40px; gap: 5px; margin: 0; padding: 5px 3px; font-size: 12px; }
+      #left .nav { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; border: 0; box-shadow: none; margin: 0; padding: 0; }
+      .nav a { position: relative; flex-direction: column; justify-content: center; min-height: 47px; gap: 3px; margin: 0; padding: 4px 2px; font-size: 11px; text-align: center; }
+      .nav .badge { position: absolute; right: 2px; top: 0; font-size: 10px; }
       .nav-icon { font-size: 16px; width: 19px; height: 19px; }
       .nav .badge { margin-left: 0; }
       #toast { bottom: calc(102px + env(safe-area-inset-bottom)); }
@@ -338,6 +355,7 @@
     const state = { me: null, meUser: null };
     let currentList = null; // the post list of the current page (to reload it)
     let unreadCount = 0;
+    let notificationCount = 0, unreadVersion = 0;
     let unreadTimer = null;
     const ALLOWED_MEDIA = ["image/jpeg", "image/png", "image/gif", "image/webp", "video/mp4", "video/webm"];
 
@@ -436,6 +454,8 @@
       };
       paint();
       b.addEventListener("click", async () => {
+        if (b.disabled) return;
+        b.disabled = true;
         try {
           const r = await send("/api/users/" + u._id + "/follow", {});
           u.isFollowing = r.isFollowing;
@@ -443,6 +463,7 @@
           paint();
           if (onChange) onChange(u);
         } catch (e) { showError(e); }
+        finally { b.disabled = false; }
       });
       return b;
     }
@@ -574,12 +595,15 @@
       paint();
 
       likeBtn.addEventListener("click", async () => {
+        if (likeBtn.disabled) return;
+        likeBtn.disabled = true;
         try {
           const r = await send("/api/posts/" + p._id + "/like", {});
           p.liked = r.liked;
           p.likesCount = r.likesCount;
           paint();
         } catch (e) { showError(e); }
+        finally { likeBtn.disabled = false; }
       });
 
       const list = h("div");
@@ -608,40 +632,86 @@
         });
       }
 
-      const input = h("input", { placeholder: "Write a comment…", maxLength: 500 });
-      const form = h("form", { className: "cform" }, avatar(state.meUser, 28), input);
+      const input = h("input", { placeholder: "Write a comment…", maxLength: 500, ariaLabel: "Write a comment" });
+      const postComment = h("button", { className: "btn small light", type: "submit", textContent: "Send" });
+      const form = h("form", { className: "cform" }, avatar(state.meUser, 28), input, postComment);
       form.addEventListener("submit", async (ev) => {
         ev.preventDefault();
         const text = input.value.trim();
-        if (!text) return;
+        if (!text || postComment.disabled) return;
+        postComment.disabled = true;
+        input.disabled = true;
         try {
           const c = await send("/api/posts/" + p._id + "/comments", { text });
           list.append(makeCommentRow(c));
           setCommentCount(p.commentsCount + 1);
           input.value = "";
         } catch (e) { showError(e); }
+        finally { input.disabled = false; postComment.disabled = false; }
       });
 
-      let delBtn = null;
+      const content = h("div", { className: "content", textContent: p.content, hidden: !p.content });
+      const tags = h("div", { className: "tags", hidden: !p.tags?.length }, (p.tags || []).map(tagLink));
+      const edited = h("span", { className: "muted", textContent: " · Edited", hidden: !p.editedAt });
+      let delBtn = null, editBtn = null, editForm = null;
       if (p.canDelete) {
-        delBtn = h("button", { className: "del", title: "Delete post", textContent: "×" });
+        delBtn = h("button", { className: "del", type: "button", title: "Delete post", ariaLabel: "Delete publication", textContent: "×" });
+        editBtn = h("button", { className: "btn small light", type: "button", textContent: "Edit", ariaLabel: "Edit publication" });
+        const text = h("textarea", { maxLength: 500, rows: 4, value: p.content });
+        const editTags = h("input", { maxLength: 1000, value: (p.tags || []).join(", ") });
+        const save = h("button", { className: "btn small", type: "submit", textContent: "Save changes" });
+        const cancel = h("button", { className: "btn small light", type: "button", textContent: "Cancel" });
+        editForm = h("form", { className: "post-edit", hidden: true },
+          h("label", { className: "field" }, h("span", { textContent: "Publication text" }), text),
+          h("label", { className: "field" }, h("span", { textContent: "Hashtags (up to 5, comma separated)" }), editTags),
+          h("div", { className: "mini" }, save, cancel));
+        function closeEditor() {
+          editForm.hidden = true;
+          content.hidden = !p.content;
+          tags.hidden = !p.tags?.length;
+          editBtn.hidden = false;
+          editBtn.focus();
+        }
+        editBtn.addEventListener("click", () => {
+          text.value = p.content || ""; editTags.value = (p.tags || []).join(", ");
+          editForm.hidden = false; content.hidden = true; tags.hidden = true; editBtn.hidden = true;
+          text.focus();
+        });
+        cancel.addEventListener("click", closeEditor);
+        editForm.addEventListener("submit", async ev => {
+          ev.preventDefault();
+          if (save.disabled) return;
+          save.disabled = cancel.disabled = delBtn.disabled = text.disabled = editTags.disabled = true;
+          try {
+            const r = await api("/api/posts/" + p._id, { method: "PATCH", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ content: text.value, tags: editTags.value }) });
+            p.content = r.content; p.tags = r.tags; p.editedAt = r.editedAt;
+            content.textContent = p.content;
+            tags.replaceChildren(...p.tags.map(tagLink));
+            edited.hidden = false; closeEditor();
+          } catch (e) { showError(e); }
+          finally { save.disabled = cancel.disabled = delBtn.disabled = text.disabled = editTags.disabled = false; }
+        });
         delBtn.addEventListener("click", async () => {
-          if (!confirm("Delete this post?")) return;
+          if (delBtn.disabled || !confirm("Delete this post?")) return;
+          delBtn.disabled = true;
+          if (editBtn) editBtn.disabled = true;
           try {
             await api("/api/posts/" + p._id, { method: "DELETE" });
             onDeleted();
-          } catch (e) { showError(e); }
+          } catch (e) { showError(e); delBtn.disabled = false; if (editBtn) editBtn.disabled = false; }
         });
       }
 
       return h("article", { className: "card post" },
         h("div", { className: "post-head" },
           avatar(p.author, 40),
-          h("div", {}, profileLink(p.author._id, p.author.username), h("div", { className: "time", textContent: timeAgo(p.createdAt) })),
-          delBtn),
-        p.content ? h("div", { className: "content", textContent: p.content }) : null,
+          h("div", { className: "grow" }, profileLink(p.author._id, p.author.username),
+            h("div", { className: "time" }, h("a", { className: "time", href: "#/post/" + p._id, textContent: timeAgo(p.createdAt), title: "Open publication" }), edited)),
+          p.canDelete ? h("div", { className: "post-tools" }, editBtn, delBtn) : null),
+        content, editForm,
         p.media ? mediaEl(p.media) : null,
-        p.tags && p.tags.length ? h("div", { className: "tags" }, p.tags.map(tagLink)) : null,
+        tags,
         h("div", { className: "stats" }, likesEl, commentsEl),
         h("div", { className: "acts" }, likeBtn, h("button", { className: "link", textContent: "Comment", onclick: () => input.focus() })),
         viewAll, list, form);
@@ -652,39 +722,53 @@
       const list = h("div");
       const empty = h("p", { className: "muted center", textContent: emptyText, hidden: true });
       const more = h("button", { className: "btn light more", textContent: "Load more", hidden: true });
-      let page = 1;
+      let page = 0, loading = false, version = 0, retryReset = false;
       async function load(reset) {
+        if (loading && !reset) return;
+        const request = ++version, next = reset ? 1 : page + 1;
+        loading = true; more.disabled = true; more.textContent = "Loading…";
         try {
-          if (reset) { page = 1; list.replaceChildren(); }
-          const d = await api(buildUrl(page));
+          const d = await api(buildUrl(next));
+          if (request !== version) return;
+          if (reset) list.replaceChildren();
           d.items.forEach((p) => list.append(renderPost(p, () => load(true))));
+          page = next; retryReset = false;
           more.hidden = !d.hasMore;
           empty.hidden = list.children.length > 0;
-        } catch (e) { showError(e); }
+          more.textContent = "Load more";
+        } catch (e) {
+          if (request !== version) return;
+          retryReset = reset; more.hidden = false; more.textContent = "Retry"; showError(e);
+        } finally {
+          if (request === version) { loading = false; more.disabled = false; }
+        }
       }
-      more.addEventListener("click", () => { page += 1; load(false); });
+      more.addEventListener("click", () => load(retryReset || page === 0));
       load(true);
       return { el: h("div", {}, list, empty, more), reload: () => load(true) };
     }
 
     function composer(onPosted) {
-      const ta = h("textarea", { placeholder: "What's on your mind, " + state.meUser.username + "?", maxLength: 500 });
-      const tags = h("input", { placeholder: "Tags (comma separated, optional)" });
+      const ta = h("textarea", { placeholder: "What's on your mind, " + state.meUser.username + "?", maxLength: 500, ariaLabel: "Publication text" });
+      const tags = h("input", { placeholder: "Up to 5 tags (comma separated)", ariaLabel: "Publication hashtags", maxLength: 1000 });
+      const share = h("button", { className: "btn", type: "submit", textContent: "Share" });
       const picker = mediaPicker();
       const form = h("form", { className: "card composer" },
         h("div", { className: "compose-head" },
           avatar(state.meUser, 40),
           h("h3", { textContent: "Create a publication" })), ta, picker.el,
-        h("div", { className: "row" }, tags, h("button", { className: "btn", type: "submit", textContent: "Share" })));
+        h("div", { className: "row" }, tags, share));
       form.addEventListener("submit", async (ev) => {
         ev.preventDefault();
         if (picker.uploading()) return showError(new Error("Please wait for the upload to finish"));
-        if (!ta.value.trim() && !picker.fileId()) return;
+        if (share.disabled || (!ta.value.trim() && !picker.fileId())) return;
+        share.disabled = true;
         try {
           await send("/api/posts", { content: ta.value, tags: tags.value, mediaId: picker.fileId() });
           ta.value = ""; tags.value = ""; picker.reset();
           onPosted();
         } catch (e) { showError(e); }
+        finally { share.disabled = false; }
       });
       return form;
     }
@@ -931,15 +1015,100 @@
       main.append(card);
     }
 
+    // ---------- notifications and post detail ----------
+    async function pagePost(main, id) {
+      const section = h("section", {}, h("h1", { className: "page-title", textContent: "Publication" }));
+      main.append(section);
+      try {
+        const p = await api("/api/posts/" + encodeURIComponent(id));
+        section.append(renderPost(p, () => { location.hash = "#/"; }));
+      } catch (e) {
+        section.append(h("div", { className: "card" }, h("p", { textContent: e.message }), h("a", { href: "#/", textContent: "Back to your feed" })));
+      }
+    }
+
+    async function pageNotifications(main) {
+      const all = h("button", { className: "btn small light", textContent: "Mark all as read" });
+      const refresh = h("button", { className: "btn small light", textContent: "Refresh" });
+      const list = h("div", { className: "card", hidden: true });
+      const empty = h("p", { className: "muted center", textContent: "Loading notifications…", hidden: false });
+      const more = h("button", { className: "btn light more", textContent: "Load more", hidden: true });
+      const section = h("section", {}, h("div", { className: "page-actions" },
+        h("h1", { className: "page-title", textContent: "Notifications" }), refresh, all), list, empty, more);
+      main.append(section);
+      let next = null, busy = false;
+      function makeRow(n) {
+        const action = { follow: " started following you.", like: " liked your publication.", comment: " commented on your publication." }[n.type];
+        const href = n.postId ? "#/post/" + n.postId : n.actor._id ? "#/profile/" + n.actor._id : "#/people";
+        const link = h("a", { className: "notification-link grow", href },
+          h("strong", { textContent: n.actor.username }), action,
+          h("span", { className: "muted", textContent: timeAgo(n.createdAt) + (n.readAt ? "" : " · New") }));
+        const dot = h("span", { className: "notification-dot", ariaHidden: "true", hidden: !!n.readAt });
+        const mark = h("button", { className: "btn small light", textContent: "Mark read", hidden: !!n.readAt });
+        const row = h("div", { className: "notification-row" + (n.readAt ? "" : " unread") }, avatar(n.actor, 44), link, dot, mark);
+        const markRead = async () => {
+          if (n.readAt) return;
+          await api("/api/notifications/" + n._id + "/read", { method: "PATCH" });
+          n.readAt = new Date();
+          row.classList.remove("unread"); dot.hidden = true; mark.hidden = true;
+          link.lastChild.textContent = timeAgo(n.createdAt);
+          refreshUnread();
+        };
+        mark.addEventListener("click", async () => {
+          if (mark.disabled) return;
+          mark.disabled = true;
+          try { await markRead(); } catch (e) { showError(e); }
+          finally { mark.disabled = false; }
+        });
+        link.addEventListener("click", async ev => {
+          if (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey || n.readAt) return;
+          ev.preventDefault();
+          try { await markRead(); } catch (e) { showError(e); }
+          if (section.isConnected) location.hash = href;
+        });
+        return row;
+      }
+      async function load(reset) {
+        if (busy || !section.isConnected) return;
+        busy = true; refresh.disabled = more.disabled = all.disabled = true;
+        more.textContent = "Loading…";
+        try {
+          const d = await api("/api/notifications" + (!reset && next ? "?before=" + encodeURIComponent(next) : ""));
+          if (!section.isConnected) return;
+          if (reset) list.replaceChildren();
+          list.append(...d.items.map(makeRow));
+          next = d.next;
+          list.hidden = !list.children.length; empty.hidden = !!list.children.length;
+          empty.textContent = "No notifications yet.";
+          more.hidden = !next; more.textContent = "Load more";
+        } catch (e) { showError(e); more.textContent = "Retry"; if (!list.children.length) empty.textContent = "Could not load notifications. Select Refresh to try again."; }
+        finally { busy = false; refresh.disabled = more.disabled = all.disabled = false; }
+      }
+      refresh.addEventListener("click", () => { load(true); refreshUnread(); });
+      more.addEventListener("click", () => load(false));
+      all.addEventListener("click", async () => {
+        if (busy) return;
+        busy = true; all.disabled = refresh.disabled = more.disabled = true;
+        try { await send("/api/notifications/read-all", {}); }
+        catch (e) { showError(e); }
+        finally { busy = false; all.disabled = refresh.disabled = more.disabled = false; }
+        await load(true); refreshUnread();
+      });
+      await load(true);
+    }
+
     // ---------- messages ----------
     async function refreshUnread() {
       if (!state.me) return;
-      try {
-        const d = await api("/api/messages/unread");
-        unreadCount = d.count;
-        const b = $("unreadBadge");
-        if (b) { b.textContent = unreadCount; b.hidden = !unreadCount; }
-      } catch (e) { /* the badge is optional */ }
+      const me = state.me, version = ++unreadVersion;
+      const [m, n] = await Promise.allSettled([api("/api/messages/unread"), api("/api/notifications/unread")]);
+      if (version !== unreadVersion || state.me !== me) return;
+      if (m.status === "fulfilled") unreadCount = m.value.count;
+      if (n.status === "fulfilled") notificationCount = n.value.count;
+      for (const [id, count] of [["unreadBadge", unreadCount], ["notificationBadge", notificationCount]]) {
+        const b = $(id);
+        if (b) { b.textContent = count > 99 ? "99+" : count; b.hidden = !count; b.title = count + " unread"; }
+      }
     }
 
     function messageRow(m) {
@@ -1071,6 +1240,8 @@
           navLink("#/stats", "Statistics", "▥", path === "/stats"),
           navLink("#" + mine, "My profile", "◉", path === mine),
           navLink("#/people", "People", "♙", path === "/people"),
+          navLink("#/notifications", "Notifications", "🔔︎", path === "/notifications",
+            h("span", { id: "notificationBadge", className: "badge", textContent: notificationCount, hidden: !notificationCount })),
           navLink("#/messages", "Messages", "✉", path.startsWith("/messages"),
             h("span", { id: "unreadBadge", className: "badge", textContent: unreadCount, hidden: !unreadCount }))));
     }
@@ -1104,6 +1275,8 @@
         if (path === "/") await pageFeed(main);
         else if (path === "/explore") await pageExplore(main, params.get("tag") || "");
         else if (path === "/stats") await pageStats(main);
+        else if (path === "/notifications") await pageNotifications(main);
+        else if (path.startsWith("/post/")) await pagePost(main, path.split("/")[2]);
         else if (path.startsWith("/profile/")) await pageProfile(main, path.split("/")[2]);
         else if (path === "/people") { $("q").value = params.get("q") || ""; await pagePeople(main, params.get("q") || ""); }
         else if (path === "/messages" || path.startsWith("/messages/")) await pageMessages(main, path.split("/")[2] || null);
@@ -1118,7 +1291,7 @@
 
     // Logged out: only the login / sign-up card is visible
     function showAuth(msg) {
-      state.me = null; state.meUser = null; currentList = null; unreadCount = 0;
+      state.me = null; state.meUser = null; currentList = null; unreadCount = notificationCount = 0; unreadVersion++;
       clearInterval(unreadTimer);
       $("main").replaceChildren(); $("left").replaceChildren(); $("right").replaceChildren();
       $("layout").hidden = true; $("who").hidden = true; $("search").hidden = true; $("auth").hidden = false;

@@ -34,7 +34,7 @@ app.use((req, res, next) => {
 app.use("/avatars", express.static(path.join(__dirname, "assets", "avatars"), { index: false, maxAge: "7d" }));
 
 const client = new MongoClient(URI);
-let users, posts, sessions, messages, mediaFiles, bucket, likes, comments;
+let users, posts, sessions, messages, mediaFiles, bucket, likes, comments, notifications;
 let DUMMY_HASH; // sert à garder le même temps de réponse quand l'utilisateur n'existe pas
 
 // =====================================================================
@@ -92,6 +92,31 @@ async function addUsernames(comments) {
   return comments;
 }
 
+// Normalisation commune à la création et à la modification.
+function normalizeTags(value) {
+  if (typeof value !== "string" || value.length > 1000) return null;
+  const tags = [...new Set(value.split(",").map(t => t.trim().toLowerCase().replace(/^#+/, "")).filter(Boolean))];
+  if (tags.length > 5 || tags.some(t => t.length > 100 || /[\s#]/u.test(t))) return null;
+  return tags;
+}
+
+// Notifications dérivées des actions réellement enregistrées. Une panne du service
+// de notifications ne doit pas transformer un like déjà enregistré en échec HTTP.
+async function notify(type, recipientId, actorId, eventKey, postId) {
+  if (recipientId.equals(actorId)) return;
+  try {
+    const doc = { type, recipientId, actorId, eventKey, createdAt: new Date(), readAt: null };
+    if (postId) doc.postId = postId;
+    await notifications.updateOne({ eventKey }, { $setOnInsert: doc }, { upsert: true });
+  } catch (e) {
+    if (e.code !== 11000) console.error("Notification write:", e.message);
+  }
+}
+async function clearNotifications(filter) {
+  try { await notifications.deleteMany(filter); }
+  catch (e) { console.error("Notification cleanup:", e.message); }
+}
+
 // Utilisé par le fil d'actualité et par le mur d'un profil
 // Les likes et les commentaires sont dans leurs propres collections ("likes" et "comments") :
 // le post ne garde que les compteurs (likesCount, commentsCount).
@@ -116,6 +141,7 @@ async function getPosts(match, me, page) {
           content: 1,
           tags: 1,
           createdAt: 1,
+          editedAt: 1,
           media: 1,
           likesCount: { $ifNull: ["$likesCount", 0] },
           commentsCount: { $ifNull: ["$commentsCount", 0] },
@@ -433,19 +459,63 @@ app.post(
       { projection: { _id: 1 } }
     );
     if (already) {
-      await users.updateOne({ _id: meId }, { $pull: { following: target } });
-      await users.updateOne({ _id: target }, { $inc: { followersCount: -1 } });
+      const r = await users.updateOne({ _id: meId, following: target }, { $pull: { following: target } });
+      if (r.modifiedCount) {
+        await users.updateOne({ _id: target, followersCount: { $gt: 0 } }, { $inc: { followersCount: -1 } });
+        await clearNotifications({ eventKey: "follow:" + meId + ":" + target });
+      }
     } else {
       const r = await users.updateOne(
         { _id: meId, following: { $ne: target } },
         { $addToSet: { following: target } }
       );
-      if (r.modifiedCount) await users.updateOne({ _id: target }, { $inc: { followersCount: 1 } });
+      if (r.modifiedCount) {
+        await users.updateOne({ _id: target }, { $inc: { followersCount: 1 } });
+        await notify("follow", target, meId, "follow:" + meId + ":" + target);
+      }
     }
     const t = await users.findOne({ _id: target }, { projection: { followersCount: 1 } });
     res.json({ isFollowing: !already, followersCount: t.followersCount || 0 });
   })
 );
+
+// Centre de notifications privé : curseur ObjectId stable, jointure vers l'acteur.
+app.get("/api/notifications/unread", wrap(async (req, res) => {
+  res.json({ count: await notifications.countDocuments({ recipientId: req.user._id, readAt: null }) });
+}));
+app.get("/api/notifications", wrap(async (req, res) => {
+  const match = { recipientId: req.user._id };
+  if (req.query.before !== undefined) {
+    const before = oid(req.query.before);
+    if (!before) return res.status(400).json({ error: "Invalid notification cursor" });
+    match._id = { $lt: before };
+  }
+  const rows = await notifications.aggregate([
+    { $match: match }, { $sort: { _id: -1 } }, { $limit: 21 },
+    { $lookup: { from: "users", localField: "actorId", foreignField: "_id", as: "actor" } },
+    { $unwind: { path: "$actor", preserveNullAndEmptyArrays: true } },
+    { $project: { type: 1, postId: 1, readAt: 1, createdAt: 1,
+      "actor._id": 1, "actor.username": 1, "actor.avatarFileId": 1,
+      "actor.gender": 1, "actor.demoAvatar": 1 } }
+  ]).toArray();
+  const items = rows.slice(0, 20).map(row => ({
+    ...row, actor: publicAvatar(row.actor || { username: "Unknown user" })
+  }));
+  res.json({ items, next: rows.length > 20 ? items[items.length - 1]._id : null });
+}));
+app.patch("/api/notifications/:id/read", wrap(async (req, res) => {
+  const id = oid(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid id" });
+  const filter = { _id: id, recipientId: req.user._id };
+  const result = await notifications.updateOne({ ...filter, readAt: null }, { $set: { readAt: new Date() } });
+  if (!result.matchedCount && !await notifications.findOne(filter, { projection: { _id: 1 } }))
+    return res.status(404).json({ error: "Notification not found" });
+  res.json({ ok: true });
+}));
+app.post("/api/notifications/read-all", wrap(async (req, res) => {
+  const result = await notifications.updateMany({ recipientId: req.user._id, readAt: null }, { $set: { readAt: new Date() } });
+  res.json({ ok: true, updated: result.modifiedCount });
+}));
 
 // Suggestions : 5 personnes au hasard que je ne suis pas encore
 app.get(
@@ -604,15 +674,13 @@ app.get(
 app.post(
   "/api/posts",
   wrap(async (req, res) => {
-    const content = String(req.body.content || "").trim().slice(0, 500);
+    const content = req.body.content === undefined ? "" : req.body.content;
     const mediaId = req.body.mediaId ? String(req.body.mediaId) : null;
-    if (!content && !mediaId) return res.status(400).json({ error: "Write something or add a photo/video" });
-
-    const tags = String(req.body.tags || "")
-      .split(",")
-      .map((t) => t.trim().toLowerCase().replace(/^#/, ""))
-      .filter(Boolean)
-      .slice(0, 5);
+    if (typeof content !== "string" || content.trim().length > 500)
+      return res.status(400).json({ error: "Enter at most 500 characters." });
+    if (!content.trim() && !mediaId) return res.status(400).json({ error: "Write something or add a photo/video" });
+    const tags = normalizeTags(req.body.tags ?? "");
+    if (!tags) return res.status(400).json({ error: "Use up to 5 comma-separated hashtags without spaces." });
 
     const postId = new ObjectId();
     let media = null;
@@ -624,7 +692,7 @@ app.post(
     const doc = {
       _id: postId,
       authorId: req.user._id,
-      content,
+      content: content.trim(),
       tags,
       likesCount: 0,
       commentsCount: 0,
@@ -642,6 +710,36 @@ app.post(
   })
 );
 
+// Lien direct vers une publication (notamment depuis une notification).
+app.get("/api/posts/:id", wrap(async (req, res) => {
+  const id = oid(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid post id" });
+  const result = await getPosts({ _id: id }, req.user, 1);
+  if (!result.items.length) return res.status(404).json({ error: "Publication no longer available" });
+  res.json(result.items[0]);
+}));
+
+// Modifier le texte et les tags sans toucher au média, à l'auteur ni aux compteurs.
+app.patch("/api/posts/:id", wrap(async (req, res) => {
+  const id = oid(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid post id" });
+  const body = req.body || {};
+  const filter = { _id: id, authorId: req.user._id };
+  const current = await posts.findOne(filter, { projection: { content: 1, tags: 1, media: 1 } });
+  if (!current) return res.status(404).json({ error: "Publication not found or not yours" });
+  if (typeof body.content !== "string" || body.content.trim().length > 500)
+    return res.status(400).json({ error: "Enter at most 500 characters." });
+  if (!body.content.trim() && !current.media?.fileId)
+    return res.status(400).json({ error: "A publication without media cannot be empty." });
+  const tags = normalizeTags(body.tags);
+  if (!tags) return res.status(400).json({ error: "Use up to 5 comma-separated hashtags without spaces." });
+  const updated = await posts.findOneAndUpdate(filter,
+    { $set: { content: body.content.trim(), tags, editedAt: new Date() } },
+    { returnDocument: "after", projection: { content: 1, tags: 1, editedAt: 1 } });
+  if (!updated) return res.status(404).json({ error: "Publication not found or not yours" });
+  res.json(updated);
+}));
+
 // Supprimer mon post (le filtre authorId garantit qu'on ne supprime pas celui d'un autre)
 // Si le post contient une photo/vidéo, le fichier GridFS est supprimé aussi.
 app.delete(
@@ -653,6 +751,7 @@ app.delete(
     if (!removed) return res.status(403).json({ error: "You can only delete your own posts" });
     await likes.deleteMany({ postId });
     await comments.deleteMany({ postId });
+    await clearNotifications({ postId });
     if (removed.media && removed.media.fileId) {
       await bucket.delete(removed.media.fileId).catch((e) => console.error("GridFS delete:", e.message));
     }
@@ -668,26 +767,30 @@ app.post(
     const postId = oid(req.params.id);
     const userId = req.user._id;
     if (!postId) return res.status(400).json({ error: "Invalid id" });
-    const exists = await posts.findOne({ _id: postId }, { projection: { _id: 1 } });
+    const exists = await posts.findOne({ _id: postId }, { projection: { authorId: 1 } });
     if (!exists) return res.status(404).json({ error: "Post not found" });
 
     const had = await likes.findOne({ postId, userId }, { projection: { _id: 1 } });
     let liked;
     if (had) {
       const r = await likes.deleteOne({ _id: had._id });
-      if (r.deletedCount) await posts.updateOne({ _id: postId }, { $inc: { likesCount: -1 } });
+      if (r.deletedCount) {
+        await posts.updateOne({ _id: postId, likesCount: { $gt: 0 } }, { $inc: { likesCount: -1 } });
+        await clearNotifications({ eventKey: "like:" + had._id });
+      }
       liked = false;
     } else {
       try {
-        await likes.insertOne({ postId, userId, createdAt: new Date() });
+        const result = await likes.insertOne({ postId, userId, createdAt: new Date() });
         await posts.updateOne({ _id: postId }, { $inc: { likesCount: 1 } });
+        await notify("like", exists.authorId, userId, "like:" + result.insertedId, postId);
       } catch (e) {
         if (e.code !== 11000) throw e; // 11000 : déjà liké (double clic), on ignore
       }
       liked = true;
     }
     const p = await posts.findOne({ _id: postId }, { projection: { likesCount: 1 } });
-    res.json({ liked, likesCount: Math.max(0, p.likesCount || 0) });
+    res.json({ liked, likesCount: Math.max(0, p?.likesCount || 0) });
   })
 );
 
@@ -712,7 +815,7 @@ app.post(
     const postId = oid(req.params.id);
     const text = String(req.body.text || "").trim().slice(0, 500);
     if (!postId || !text) return res.status(400).json({ error: "Invalid comment" });
-    const p = await posts.findOne({ _id: postId }, { projection: { _id: 1 } });
+    const p = await posts.findOne({ _id: postId }, { projection: { authorId: 1 } });
     if (!p) return res.status(404).json({ error: "Post not found" });
 
     const comment = { _id: new ObjectId(), postId, userId: req.user._id, text, createdAt: new Date() };
@@ -723,6 +826,7 @@ app.post(
       throw e;
     }
     await posts.updateOne({ _id: postId }, { $inc: { commentsCount: 1 } });
+    await notify("comment", p.authorId, req.user._id, "comment:" + comment._id, postId);
     res.status(201).json({ ...comment, username: req.user.username, avatarFileId: req.user.avatarFileId || null, avatarKey: avatarKey(req.user) });
   })
 );
@@ -758,6 +862,7 @@ app.delete(
     if (!removed) return res.status(404).json({ error: "Comment not found or not yours" });
     // Le compteur est décrémenté uniquement lorsqu'un document a réellement été supprimé.
     await posts.updateOne({ _id: postId, commentsCount: { $gt: 0 } }, { $inc: { commentsCount: -1 } });
+    await clearNotifications({ eventKey: "comment:" + removed._id });
     const post = await posts.findOne({ _id: postId }, { projection: { commentsCount: 1 } });
     res.json({ ok: true, commentsCount: Math.max(0, post?.commentsCount || 0) });
   })
@@ -1168,6 +1273,7 @@ async function main() {
   messages = db.collection("messages");
   likes = db.collection("likes");
   comments = db.collection("comments");
+  notifications = db.collection("notifications");
   mediaFiles = db.collection("media.files");
   bucket = new GridFSBucket(db, { bucketName: "media" });
 
@@ -1186,6 +1292,10 @@ async function main() {
   await messages.createIndex({ conversationKey: 1, createdAt: -1 });
   await messages.createIndex({ recipientId: 1, readAt: 1 });
   await messages.createIndex({ senderId: 1, createdAt: -1 });
+  await notifications.createIndex({ eventKey: 1 }, { unique: true });
+  await notifications.createIndex({ recipientId: 1, _id: -1 });
+  await notifications.createIndex({ recipientId: 1, readAt: 1 });
+  await notifications.createIndex({ postId: 1 });
 
   // Ménage : fichiers envoyés mais jamais attachés (plus d'1 jour) = orphelins, on les supprime
   try {
