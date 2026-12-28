@@ -38,6 +38,10 @@ async function request(session, method, route, data, expected = 200, raw = false
   const cookie = res.headers.get("set-cookie");
   if (session && cookie) session.cookie = cookie.split(";")[0];
   assert.equal(res.status, expected, method + " " + route + " : HTTP " + res.status);
+  if (method === "GET" && route.startsWith("/api/media/") && expected === 200) {
+    // Toutes les pièces jointes de ce jeu de test sont au format PNG.
+    assert.equal(res.headers.get("content-type"), "image/png", "Type MIME GridFS");
+  }
   if ((res.headers.get("content-type") || "").includes("application/json")) return res.json();
   return Buffer.from(await res.arrayBuffer());
 }
@@ -187,6 +191,12 @@ async function main() {
       await request(a, "PUT", route, Buffer.from("not an image"), 400, true);
       avatar = (await request(a, "PUT", route, png, 200, true)).avatarFileId;
       assert.equal((await request(b, "GET", "/api/users/" + alice)).avatarFileId, avatar);
+      assert.deepEqual(await request(b, "GET", "/api/media/" + avatar), png);
+      const fileFilter = { _id: new ObjectId(avatar) };
+      const files = db.collection("media.files");
+      assert.equal((await files.findOne(fileFilter)).metadata.contentType, "image/png");
+      // Simuler un fichier écrit avant la migration, dans la base de test uniquement.
+      await files.updateOne(fileFilter, { $set: { contentType: "image/png" }, $unset: { "metadata.contentType": "" } });
       assert.deepEqual(await request(b, "GET", "/api/media/" + avatar), png);
       const next = (await request(a, "PUT", route, png, 200, true)).avatarFileId;
       assert.notEqual(next, avatar);

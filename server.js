@@ -816,8 +816,7 @@ app.put(
     if (!validAvatarSignature(req.body, type)) return res.status(400).json({ error: "Invalid image file." });
     const userId = req.user._id;
     const stream = bucket.openUploadStream("avatar", {
-      contentType: type,
-      metadata: { ownerId: userId, kind: "image", attachedTo: { type: "profile", id: userId } }
+      metadata: { contentType: type, ownerId: userId, kind: "image", attachedTo: { type: "profile", id: userId } }
     });
     try {
       await new Promise((resolve, reject) => {
@@ -897,8 +896,7 @@ app.post("/api/media", (req, res) => {
 
   const name = String(req.query.name || "file").replace(/[^\w.\- ]/g, "_").slice(0, 100);
   const up = bucket.openUploadStream(name, {
-    contentType: type,
-    metadata: { ownerId: req.user._id, kind, attachedTo: null },
+    metadata: { contentType: type, ownerId: req.user._id, kind, attachedTo: null },
   });
   let size = 0;
   let stopped = false;
@@ -948,7 +946,12 @@ app.get(
     if (!mine && !inPost && !inMsg && !inProfile) return res.status(403).json({ error: "Forbidden" });
 
     const size = f.length;
-    res.setHeader("Content-Type", f.contentType || "application/octet-stream");
+    // Driver 7 : les nouveaux types MIME sont stockés dans metadata.
+    // Les anciens fichiers restent lisibles grâce au champ GridFS historique.
+    const contentType = meta.contentType || f.contentType;
+    res.setHeader("Content-Type",
+      Object.prototype.hasOwnProperty.call(MEDIA_TYPES, contentType) ? contentType : "application/octet-stream"
+    );
     res.setHeader("Accept-Ranges", "bytes");
     res.setHeader("Cache-Control", att?.type === "profile" ? "private, no-store" : "private, max-age=3600");
     if (size === 0) return res.status(200).end();

@@ -9,10 +9,10 @@ likes, commentaires et messagerie privée avec pièces jointes. Tout est stocké
 
 | Outil | Version |
 |---|---|
-| Node.js | 24 chez Karim (minimum requis : 20.12) |
+| Node.js | 24 chez Karim (minimum requis : 20.19.0) |
 | npm | celui fourni avec Node |
 | Express | ^4.19.2 |
-| Driver MongoDB pour Node (`mongodb`) | ^6.8.0 |
+| Driver MongoDB pour Node (`mongodb`) | 7.x (au moins 7.9.1, version exacte dans `package-lock.json`) |
 | MongoDB Server | Community 7.x ou 8.x *(vérifier avec `mongod --version` et compléter ici)* |
 | Interface | HTML + CSS + JavaScript pur (pas de framework) |
 | Mots de passe / sessions | module `crypto` de Node (scrypt, jeton de session hashé SHA-256) |
@@ -143,6 +143,10 @@ Lancer `npm run setup-db` pour actualiser le validateur des utilisateurs. Le con
 ## Interface responsive
 
 Le thème visuel de MiniBook est indépendant de la base de données : variables CSS, mode clair/sombre et préférence dans `localStorage`. Sur petits écrans, la navigation conserve les six rubriques en bas de l'écran et la messagerie s'adapte à une colonne. Les photos PNG transparentes utilisent une surface opaque et masquent l'initiale après chargement réussi, avec un retour à l'initiale si l'image ne charge pas.
+
+## Compatibilité avec le pilote MongoDB 7
+
+Les nouveaux fichiers GridFS enregistrent leur type MIME dans `metadata.contentType`. La lecture accepte aussi l’ancien champ `contentType` pour préserver les photos et vidéos déjà présentes. Le passage au pilote 7 ne nécessite donc pas de réécriture des fichiers GridFS existants.
 
 ## Tests d'intégration locaux
 
