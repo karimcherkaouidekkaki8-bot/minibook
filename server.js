@@ -841,6 +841,10 @@ async function main() {
 
   await users.createIndex({ username: 1 }, { unique: true });
   await users.createIndex({ email: 1 }, { unique: true });
+  await posts.createIndex(
+  { tags: 1, createdAt: -1, _id: -1 },
+  { name: "idx_posts_tags_date" }
+);
   await sessions.createIndex({ tokenHash: 1 }, { unique: true });
   await sessions.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }); // index TTL
   await likes.createIndex({ postId: 1, userId: 1 }, { unique: true });

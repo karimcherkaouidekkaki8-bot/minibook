@@ -111,6 +111,14 @@ const messagesValidator = {
     else await db.createCollection(name, { validator });
     console.log(name + ": collection ready with validator");
   }
+  // Index composé pour la recherche par hashtag et le tri chronologique.
+// Contribution : Ilyas Rajad
+await db.collection("posts").createIndex(
+  { tags: 1, createdAt: -1, _id: -1 },
+  { name: "idx_posts_tags_date" }
+);
+
+console.log("posts: hashtag search index ready");
   await db.collection("likes").createIndex({ postId: 1, userId: 1 }, { unique: true });
   await db.collection("likes").createIndex({ userId: 1 });
   await db.collection("comments").createIndex({ postId: 1, createdAt: 1 });
