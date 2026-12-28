@@ -188,7 +188,18 @@
 
     /* Personal profiles */
     .profile-card { overflow: hidden; }
-    .cover { height: 166px; background: radial-gradient(circle at 90% 5%, var(--cover-b) 0, transparent 60%), linear-gradient(125deg, var(--cover-a) 10%, var(--cover-b)); margin: -20px -20px 0; }
+    .cover { position: relative; height: clamp(166px, 24vw, 230px); overflow: hidden; background: radial-gradient(circle at 90% 5%, var(--cover-b) 0, transparent 60%), linear-gradient(125deg, var(--cover-a) 10%, var(--cover-b)); margin: -20px -20px 0; }
+    .cover > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center; }
+    .cover-actions { position: absolute; z-index: 1; top: 12px; right: 12px; display: flex; justify-content: flex-end; gap: 6px; flex-wrap: wrap; max-width: calc(100% - 24px); }
+    .cover-actions .btn { box-shadow: 0 2px 10px rgba(0,0,0,.13); }
+    .cover-status { display: block; margin: 5px 0 0; font-size: 12px; }
+    .counts a { color: var(--muted); padding: 5px 8px; margin: -5px 0; border-radius: 8px; }
+    .counts a:hover { background: var(--accent-soft); color: var(--accent-ink); text-decoration: underline; }
+    .connection-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin: 16px 0 8px; }
+    .connection-tabs [aria-current="page"] { background: var(--accent-soft); color: var(--accent-ink); border-color: var(--accent); }
+    .connection-head { display: flex; gap: 12px; align-items: center; }
+    .connection-head h1 { margin: 0; }
+    .connection-back { display: inline-block; margin-bottom: 15px; }
     .pavatar { position: relative; margin-top: -49px; display: inline-block; border: 5px solid var(--surface); border-radius: 50%; background: var(--surface); line-height: 0; }
     .phead { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; }
     .phead > div { min-width: 0; }
@@ -1066,6 +1077,116 @@
       return controls;
     }
 
+    function profileCover(u) {
+      const cover = h("div", { className: "cover" });
+      if (u.coverFileId) {
+        const img = h("img", { src: "/api/media/" + u.coverFileId, alt: "Profile cover" });
+        img.addEventListener("error", () => img.remove());
+        cover.append(img);
+      }
+      if (!u.isMe) return { cover, status: null };
+      const allowed = ["image/jpeg", "image/png", "image/webp"];
+      const input = h("input", { type: "file", accept: allowed.join(","), hidden: true, ariaLabel: "Choose cover image" });
+      const change = h("button", { className: "btn light small", type: "button", textContent: u.coverFileId ? "Change cover" : "Add cover", title: "JPG, PNG or WEBP · up to 5 MB" });
+      const remove = h("button", { className: "btn light small", type: "button", textContent: "Remove cover", hidden: !u.coverFileId });
+      const status = h("small", { className: "muted cover-status", role: "status", hidden: true });
+      cover.append(h("div", { className: "cover-actions" }, input, change, remove));
+      async function update(opts) {
+        change.disabled = remove.disabled = true;
+        status.hidden = false;
+        status.textContent = "Saving cover…";
+        try {
+          const result = await api("/api/users/me/cover", opts);
+          if (state.meUser && String(state.me) === String(u._id)) {
+            state.meUser.coverFileId = result.coverFileId;
+            if (cover.isConnected) await route();
+          }
+        } catch (e) {
+          status.textContent = e.message || "Could not save cover.";
+        } finally { change.disabled = remove.disabled = false; }
+      }
+      change.addEventListener("click", () => input.click());
+      input.addEventListener("change", async () => {
+        const file = input.files[0]; input.value = "";
+        if (!file) return;
+        if (!allowed.includes(file.type) || !file.size || file.size > 5 * 1024 * 1024) {
+          status.hidden = false; status.textContent = "Choose a JPG, PNG or WEBP image of at most 5 MB."; return;
+        }
+        await update({ method: "PUT", headers: { "Content-Type": file.type }, body: file });
+      });
+      remove.addEventListener("click", () => {
+        if (confirm("Remove your cover image?")) update({ method: "DELETE" });
+      });
+      return { cover, status };
+    }
+
+    const connectionsHref = (id, kind) => "#/profile/" + id + "/" + kind;
+
+    async function pageConnections(main, id, kind) {
+      const u = await api("/api/users/" + id);
+      if (!main.isConnected) return;
+      const list = h("div");
+      const empty = h("p", { className: "muted", textContent: kind === "followers" ? "No followers yet." : "Not following anyone yet.", hidden: true });
+      const feedback = h("p", { className: "muted", role: "status", hidden: true });
+      const more = h("button", { className: "btn light more", type: "button", textContent: "Load more", hidden: true });
+      let cursor = null, busy = false, finished = false;
+      const seen = new Set();
+      const count = (k) => k === "followers" ? u.followersCount : u.followingCount;
+      function tab(k) {
+        const a = h("a", { href: connectionsHref(id, k), className: "btn light", textContent: (k === "followers" ? "Followers" : "Following") + " (" + count(k) + ")" });
+        if (k === kind) a.setAttribute("aria-current", "page");
+        return a;
+      }
+      const tabs = h("nav", { className: "connection-tabs", ariaLabel: "Profile connections" }, tab("followers"), tab("following"));
+      async function load() {
+        if (busy || finished) return;
+        busy = true; more.disabled = true; more.hidden = true;
+        feedback.hidden = false; feedback.textContent = "Loading…";
+        try {
+          const data = await api("/api/users/" + id + "/connections?kind=" + kind + (cursor ? "&after=" + encodeURIComponent(cursor) : ""));
+          if (!main.isConnected) return;
+          for (const person of data.items) {
+            if (seen.has(person._id)) continue;
+            seen.add(person._id);
+            const row = h("div", { className: "prow" }, avatar(person, 44),
+              h("div", { className: "grow" }, profileLink(person._id, person.username),
+                h("div", { className: "muted", textContent: person.city || "" })),
+              h("div", { className: "mini" }, followButton(person, () => {
+                // Sur sa propre liste d'abonnements, le retrait doit immédiatement
+                // refléter la relation réelle, sans déplacer le curseur.
+                if (u.isMe && kind === "following" && !person.isFollowing) {
+                  row.remove(); u.followingCount = Math.max(0, u.followingCount - 1);
+                  tabs.replaceChildren(tab("followers"), tab("following"));
+                  if (finished) empty.hidden = list.children.length > 0;
+                }
+                if (u.isMe && kind === "followers") {
+                  // Le suivi réciproque change seulement le compteur des abonnements.
+                  u.followingCount = Math.max(0, u.followingCount + (person.isFollowing ? 1 : -1));
+                  tabs.replaceChildren(tab("followers"), tab("following"));
+                }
+                loadSuggestions();
+              }), msgButton(person)));
+            list.append(row);
+          }
+          cursor = data.nextCursor; finished = !cursor;
+          more.hidden = finished; more.textContent = "Load more";
+          empty.hidden = list.children.length > 0 || !finished;
+          feedback.hidden = true;
+        } catch (e) {
+          if (main.isConnected) {
+            feedback.hidden = false; feedback.textContent = e.message || "Could not load connections.";
+            more.hidden = false; more.textContent = "Retry";
+          }
+        } finally { busy = false; more.disabled = false; }
+      }
+      more.addEventListener("click", load);
+      main.append(h("a", { className: "connection-back", href: "#/profile/" + id, textContent: "← Back to profile" }),
+        h("section", { className: "card" },
+          h("div", { className: "connection-head" }, avatar(u, 48), h("h1", { className: "page-title", textContent: u.username })),
+          tabs, list, empty, feedback, more));
+      await load();
+    }
+
     async function pageProfile(main, id) {
       const u = await api("/api/users/" + id);
       if (!main.isConnected) return;
@@ -1075,18 +1196,20 @@
       const editButton = editor ? h("button", { className: "btn light small", type: "button", textContent: "Edit profile", onclick: editor.open }) : null;
       const info = [u.city ? "📍 " + u.city : null, "Joined " + new Date(u.createdAt).toLocaleDateString()].filter(Boolean).join(" · ");
 
+      const cover = profileCover(u);
       main.append(h("div", { className: "card profile-card" },
-        h("div", { className: "cover", ariaHidden: "true" }),
+        cover.cover,
         h("div", { className: "pavatar" }, avatar(u, 90)),
         h("div", { className: "phead" },
           h("div", {}, h("h2", { textContent: u.username }), h("div", { className: "muted", textContent: info }), h("p", { textContent: u.bio || "" })),
           h("div", { className: "mini" }, fb, msgButton(u), editButton)),
         !u.avatarFileId && isDemoAvatar(u.avatarKey) ? h("p", { className: "muted", textContent: "Illustrative demo portrait" }) : null,
+        cover.status,
         u.isMe ? profilePhotoControls(u) : null,
         h("div", { className: "counts" },
           h("span", {}, h("b", { textContent: u.postsCount }), " posts"),
-          h("span", {}, followersEl, " followers"),
-          h("span", {}, h("b", { textContent: u.followingCount }), " following"))));
+          h("a", { href: connectionsHref(id, "followers") }, followersEl, " followers"),
+          h("a", { href: connectionsHref(id, "following") }, h("b", { textContent: u.followingCount }), " following"))));
 
       let wall;
       if (editor) main.append(editor.el);
@@ -1481,7 +1604,7 @@
           navLink("#/explore", "Explore", "#", path === "/explore"),
           navLink("#/saved", "Saved", "▱", path === "/saved"),
           navLink("#/stats", "Statistics", "▥", path === "/stats"),
-          navLink("#" + mine, "My profile", "◉", path === mine),
+          navLink("#" + mine, "My profile", "◉", (path === mine || path.startsWith(mine + "/"))),
           navLink("#/people", "People", "♙", path === "/people"),
           navLink("#/notifications", "Notifications", "🔔︎", path === "/notifications",
             h("span", { id: "notificationBadge", className: "badge", textContent: notificationCount, hidden: !notificationCount })),
@@ -1515,7 +1638,7 @@
       const main = h("div");
       $("main").replaceChildren(main);
       currentList = null;
-      $("layout").classList.toggle("wide", path.startsWith("/messages"));
+      $("layout").classList.toggle("wide", path.startsWith("/messages") || path === "/settings");
       renderLeft(path);
       if (path === "/settings") $("settingsLink").setAttribute("aria-current", "page");
       else $("settingsLink").removeAttribute("aria-current");
@@ -1527,13 +1650,17 @@
         else if (path === "/stats") await pageStats(main);
         else if (path === "/notifications") await pageNotifications(main);
         else if (path.startsWith("/post/")) await pagePost(main, path.split("/")[2]);
-        else if (path.startsWith("/profile/")) await pageProfile(main, path.split("/")[2]);
+        else if (path.startsWith("/profile/")) {
+          const [, , id, kind] = path.split("/");
+          if (["followers", "following"].includes(kind)) await pageConnections(main, id, kind);
+          else await pageProfile(main, id);
+        }
         else if (path === "/people") { $("q").value = params.get("q") || ""; await pagePeople(main, params.get("q") || ""); }
         else if (path === "/messages" || path.startsWith("/messages/")) await pageMessages(main, path.split("/")[2] || null);
         else main.append(h("div", { className: "card", textContent: "Page not found." }));
       } catch (e) { if (main.isConnected) showError(e); }
       if (!main.isConnected) return;
-      if (!path.startsWith("/messages")) loadSuggestions();
+      if (!path.startsWith("/messages") && path !== "/settings") loadSuggestions();
       refreshUnread();
     }
 

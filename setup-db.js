@@ -16,6 +16,7 @@ const usersValidator = {
       passwordChangedAt: { bsonType: "date" },
       bio: { bsonType: "string", maxLength: 200 },
       avatarFileId: { bsonType: "objectId" },
+      coverFileId: { bsonType: "objectId" },
       gender: { enum: ["male", "female", "unspecified"] },
       demoAvatar: { bsonType: "string", pattern: "^portrait-(0[1-9]|1[0-2])$" },
       demoAvatarOptOut: { bsonType: "bool" },
@@ -150,7 +151,8 @@ const messagesValidator = {
 
   for (const c of ["users", "posts"]) if (!existing.includes(c)) await db.createCollection(c);
   await db.command({ collMod: "users", validator: usersValidator, validationLevel: "moderate" });
-  console.log("users: validator updated (passwordHash allowed)");
+  await db.collection("users").createIndex({ following: 1, _id: 1 }, { name: "idx_users_followers_cursor" });
+  console.log("users: validator + followers index ready");
   if (existing.includes("sessions")) await db.command({ collMod: "sessions", validator: sessionsValidator, validationLevel: "moderate" });
   else await db.createCollection("sessions", { validator: sessionsValidator });
   const sessions = db.collection("sessions");

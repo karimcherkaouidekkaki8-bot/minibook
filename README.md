@@ -211,6 +211,12 @@ La rubrique **Settings** (roue dentée dans l'en-tête) affiche le nom d'utilisa
 
 Exécuter `npm run setup-db` avant le redémarrage pour appliquer le schéma et les index ; aucune migration destructive n'est requise.
 
+## Relations et couverture du profil
+
+Les compteurs Followers et Following sont des liens vers deux listes paginées (20 comptes maximum par requête), avec accès aux profils, au suivi et à la messagerie. `GET /api/users/:id/connections?kind=followers|following&after=<curseur>` utilise un curseur ObjectId, et un index multikey composé `idx_users_followers_cursor` pour les abonnés. Les listes sont visibles seulement aux comptes connectés et ne renvoient ni email ni hash de mot de passe.
+
+Le propriétaire peut ajouter, remplacer ou retirer une couverture JPG, PNG ou WEBP (5 Mo maximum, signature MIME vérifiée). La couverture a une référence `users.coverFileId` séparée de la photo personnelle et un fichier GridFS de type `cover` ; seules les couvertures actuelles sont accessibles aux autres utilisateurs connectés. Les anciens fichiers sont supprimés après remplacement ou retrait. Sans couverture, le dégradé MiniBook est conservé. L'image est recadrée dans le navigateur (sans outil de cadrage manuel dans cette version). Les suggestions sont masquées dans Settings. Exécuter `npm run setup-db` pour le nouveau schéma et l'index.
+
 ## Tests d'intégration locaux
 
 Avec MongoDB local démarré et les dépendances installées, lancer :
@@ -219,7 +225,7 @@ Avec MongoDB local démarré et les dépendances installées, lancer :
 npm test
 ```
 
-Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée trois utilisateurs fictifs, exécute seize groupes de tests API et MongoDB, puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
+Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée trois utilisateurs fictifs, exécute dix-huit groupes de tests API et MongoDB, puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
 
 Les vérifications couvrent l'authentification, le profil, les hashtags et leur pagination, les likes et commentaires, les agrégations statistiques, les photos GridFS, la messagerie privée, les index, la validation MongoDB, l'édition des publications, la confidentialité des notifications, les favoris privés, la recherche avancée, la révocation de sessions et le changement de mot de passe. Elles ne remplacent pas les tests visuels du navigateur ni un audit de sécurité complet.
 

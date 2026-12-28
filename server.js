@@ -64,6 +64,7 @@ const userView = (u, me) => ({
   city: u.city,
   bio: u.bio,
   avatarFileId: u.avatarFileId || null,
+  coverFileId: u.coverFileId || null,
   avatarKey: avatarKey(u),
   ...(me && me._id.equals(u._id) ? { gender: genderOf(u.gender) } : {}),
   createdAt: u.createdAt,
@@ -529,6 +530,32 @@ app.get(
     res.json({ ...userView(u, req.user), postsCount });
   })
 );
+
+// Relations publiques d'un profil, accessibles uniquement aux comptes connectés.
+app.get("/api/users/:id/connections", wrap(async (req, res) => {
+  const id = oid(req.params.id);
+  const kind = req.query.kind;
+  const after = req.query.after;
+  const cursor = after === undefined ? null : oid(after);
+  if (!id || !["followers", "following"].includes(kind) || (after !== undefined && !cursor)) {
+    return res.status(400).json({ error: "Invalid connection list request" });
+  }
+  const target = await users.findOne({ _id: id }, { projection: { username: 1, following: 1 } });
+  if (!target) return res.status(404).json({ error: "User not found" });
+  const filter = kind === "followers" ? { following: id } : { _id: { $in: target.following || [] } };
+  if (cursor) {
+    if (kind === "followers") filter._id = { $gt: cursor };
+    else filter._id.$gt = cursor;
+  }
+  const size = 20;
+  const list = await users.find(filter, { projection: {
+    username: 1, city: 1, avatarFileId: 1, gender: 1, demoAvatar: 1,
+    createdAt: 1, followersCount: 1, following: 1
+  } }).sort({ _id: 1 }).limit(size + 1).toArray();
+  const items = list.slice(0, size);
+  res.json({ items: items.map(u => userView(u, req.user)),
+    nextCursor: list.length > size ? String(items[items.length - 1]._id) : null });
+}));
 
 // Mur : posts d'un utilisateur
 app.get(
@@ -1048,8 +1075,8 @@ const parseAvatar = express.raw({ type: () => true, limit: AVATAR_MAX });
 function avatarType(req) {
   return String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
 }
-function validAvatarSignature(data, type) {
-  if (!Buffer.isBuffer(data) || !data.length || data.length > AVATAR_MAX) return false;
+function validAvatarSignature(data, type, max = AVATAR_MAX) {
+  if (!Buffer.isBuffer(data) || !data.length || data.length > max) return false;
   if (type === "image/jpeg") return data.length >= 4 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
   if (type === "image/png") return data.length >= 8 && data.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
   if (type === "image/webp") return data.length >= 12 && data.toString("ascii", 0, 4) === "RIFF" && data.toString("ascii", 8, 12) === "WEBP";
@@ -1132,6 +1159,77 @@ app.delete(
   })
 );
 
+// Couverture : stockage GridFS indépendant de la photo de profil.
+const COVER_MAX = 5 * 1024 * 1024;
+const parseCover = express.raw({ type: () => true, limit: COVER_MAX });
+function readCover(req, res, next) {
+  if (!AVATAR_TYPES.has(avatarType(req))) {
+    return res.status(415).json({ error: "Choose a JPG, PNG or WEBP cover image." });
+  }
+  parseCover(req, res, err => {
+    if (err) return res.status(err.status === 413 ? 413 : 400).json({
+      error: err.status === 413 ? "Cover image too large (max 5 MB)." : "Invalid image upload."
+    });
+    next();
+  });
+}
+async function cleanupCover(fileId, userId) {
+  if (!fileId) return;
+  try {
+    const file = await mediaFiles.findOne({
+      _id: fileId, "metadata.ownerId": userId, "metadata.attachedTo.type": "cover",
+      "metadata.attachedTo.id": userId
+    });
+    if (file) await bucket.delete(file._id);
+  } catch (e) { console.error("Cover image cleanup:", e.message); }
+}
+
+app.put("/api/users/me/cover", readCover, wrap(async (req, res) => {
+  const type = avatarType(req);
+  if (!validAvatarSignature(req.body, type, COVER_MAX)) return res.status(400).json({ error: "Invalid image file." });
+  const userId = req.user._id;
+  const stream = bucket.openUploadStream("cover", {
+    metadata: { contentType: type, ownerId: userId, kind: "image", attachedTo: { type: "cover", id: userId } }
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      stream.once("finish", resolve);
+      stream.once("error", reject);
+      stream.end(req.body);
+    });
+  } catch (e) {
+    await stream.abort().catch(() => {});
+    throw e;
+  }
+  let previous;
+  try {
+    previous = await users.findOneAndUpdate(
+      { _id: userId }, { $set: { coverFileId: stream.id } }, { returnDocument: "before" }
+    );
+  } catch (e) {
+    // Ne pas supprimer un fichier potentiellement référencé après une erreur réseau ambiguë.
+    try {
+      if (!await users.findOne({ _id: userId, coverFileId: stream.id })) await cleanupCover(stream.id, userId);
+    } catch (_) {}
+    throw e;
+  }
+  if (!previous) {
+    await cleanupCover(stream.id, userId);
+    return res.status(404).json({ error: "User not found" });
+  }
+  await cleanupCover(previous.coverFileId, userId);
+  res.json({ coverFileId: stream.id });
+}));
+
+app.delete("/api/users/me/cover", wrap(async (req, res) => {
+  const previous = await users.findOneAndUpdate(
+    { _id: req.user._id }, { $unset: { coverFileId: "" } }, { returnDocument: "before" }
+  );
+  if (!previous) return res.status(404).json({ error: "User not found" });
+  await cleanupCover(previous.coverFileId, req.user._id);
+  res.json({ coverFileId: null });
+}));
+
 // Analyse l'en-tête "Range: bytes=0-1023" (les navigateurs l'utilisent pour lire/avancer dans une vidéo)
 function parseRange(header, size) {
   const m = /^bytes=(\d*)-(\d*)$/.exec(String(header || "").trim());
@@ -1212,7 +1310,10 @@ app.get(
     const inProfile = att?.type === "profile" && meta.ownerId && await users.findOne(
       { _id: meta.ownerId, avatarFileId: f._id }, { projection: { _id: 1 } }
     );
-    if (!mine && !inPost && !inMsg && !inProfile) return res.status(403).json({ error: "Forbidden" });
+    const inCover = att?.type === "cover" && meta.ownerId && await users.findOne(
+      { _id: meta.ownerId, coverFileId: f._id }, { projection: { _id: 1 } }
+    );
+    if (!mine && !inPost && !inMsg && !inProfile && !inCover) return res.status(403).json({ error: "Forbidden" });
 
     const size = f.length;
     // Driver 7 : les nouveaux types MIME sont stockés dans metadata.
@@ -1222,7 +1323,7 @@ app.get(
       Object.prototype.hasOwnProperty.call(MEDIA_TYPES, contentType) ? contentType : "application/octet-stream"
     );
     res.setHeader("Accept-Ranges", "bytes");
-    res.setHeader("Cache-Control", att?.type === "profile" ? "private, no-store" : "private, max-age=3600");
+    res.setHeader("Cache-Control", ["profile", "cover"].includes(att?.type) ? "private, no-store" : "private, max-age=3600");
     if (size === 0) return res.status(200).end();
 
     const range = parseRange(req.headers.range, size);

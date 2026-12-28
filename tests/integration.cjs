@@ -131,6 +131,45 @@ async function main() {
       assert.equal((await request(b, "POST", "/api/users/" + alice + "/follow")).followersCount, 0);
     });
 
+    await check("Relations : abonnes, abonnements, confidentialite et pagination", async () => {
+      const connections = (session, id, kind, after = "") =>
+        request(session, "GET", "/api/users/" + id + "/connections?kind=" + kind + after);
+      await request({}, "GET", "/api/users/" + alice + "/connections?kind=followers", undefined, 401);
+      await request(a, "GET", "/api/users/" + alice + "/connections?kind=invalid", undefined, 400);
+      await request(a, "GET", "/api/users/" + alice + "/connections?kind=followers&after=invalid", undefined, 400);
+      await request(a, "GET", "/api/users/" + new ObjectId() + "/connections?kind=followers", undefined, 404);
+      assert.deepEqual((await connections(a, alice, "followers")).items, []);
+      await request(b, "POST", "/api/users/" + alice + "/follow");
+      await request(c, "POST", "/api/users/" + alice + "/follow");
+      await request(a, "POST", "/api/users/" + bob + "/follow");
+      const followers = (await connections(a, alice, "followers")).items;
+      assert.equal(followers.length, 2);
+      assert.ok(followers.some(u => u._id === bob && u.isFollowing));
+      assert.ok(followers.every(u => !("email" in u) && !("passwordHash" in u) && !("credentialVersion" in u)));
+      assert.equal((await connections(b, alice, "following")).items[0]._id, bob);
+      assert.equal((await connections(b, bob, "following")).items[0]._id, alice);
+      const users = db.collection("users");
+      const seed = Array.from({ length: 22 }, (_, i) => ({
+        _id: new ObjectId(), username: "list_test_" + i, email: "list" + i + "@example.invalid",
+        createdAt: new Date(), following: [new ObjectId(alice)]
+      }));
+      try {
+        await users.insertMany(seed);
+        const p1 = await connections(a, alice, "followers");
+        assert.equal(p1.items.length, 20);
+        assert.ok(p1.nextCursor);
+        const p2 = await connections(a, alice, "followers", "&after=" + p1.nextCursor);
+        assert.equal(p2.items.length, 4);
+        assert.equal(p2.nextCursor, null);
+        assert.equal(new Set([...p1.items, ...p2.items].map(u => u._id)).size, 24);
+      } finally { await users.deleteMany({ _id: { $in: seed.map(u => u._id) } }); }
+      await request(b, "POST", "/api/users/" + alice + "/follow");
+      await request(c, "POST", "/api/users/" + alice + "/follow");
+      await request(a, "POST", "/api/users/" + bob + "/follow");
+      assert.equal((await connections(a, alice, "followers")).items.length, 0);
+      assert.equal((await connections(a, alice, "following")).items.length, 0);
+    });
+
     await check("Genre et avatars : preferences, donnees privees et portraits", async () => {
       const getProfile = (s, id) => request(s, "GET", "/api/users/" + id);
       const own = await request(a, "GET", "/api/auth/me");
@@ -407,6 +446,35 @@ async function main() {
       assert.equal(await db.collection("media.chunks").countDocuments(), 0);
     });
 
+    await check("Couverture GridFS : acces, validation, remplacement et nettoyage", async () => {
+      const route = "/api/users/me/cover";
+      await request({}, "PUT", route, png, 401, true);
+      await request(a, "PUT", route, { invalid: true }, 415);
+      await request(a, "PUT", route, Buffer.from("not an image"), 400, true);
+      await request(a, "PUT", route, Buffer.alloc(5 * 1024 * 1024 + 1), 413, true);
+      const first = (await request(a, "PUT", route, png, 200, true)).coverFileId;
+      assert.ok(first);
+      assert.equal((await request(b, "GET", "/api/users/" + alice)).coverFileId, first);
+      assert.equal((await request(b, "GET", "/api/auth/me")).coverFileId, null);
+      await request({}, "GET", "/api/media/" + first, undefined, 401);
+      assert.deepEqual(await request(b, "GET", "/api/media/" + first), png);
+      const personal = (await request(a, "PUT", "/api/users/me/avatar", png, 200, true)).avatarFileId;
+      const second = (await request(a, "PUT", route, png, 200, true)).coverFileId;
+      assert.notEqual(second, first);
+      await request(b, "GET", "/api/media/" + first, undefined, 404);
+      assert.deepEqual(await request(b, "GET", "/api/media/" + second), png);
+      assert.equal((await request(b, "DELETE", route)).coverFileId, null);
+      assert.equal((await request(b, "GET", "/api/users/" + alice)).coverFileId, second);
+      assert.equal((await request(a, "DELETE", route)).coverFileId, null);
+      assert.equal((await request(b, "GET", "/api/users/" + alice)).coverFileId, null);
+      await request(b, "GET", "/api/media/" + second, undefined, 404);
+      assert.deepEqual(await request(b, "GET", "/api/media/" + personal), png);
+      await request(a, "DELETE", "/api/users/me/avatar");
+      assert.equal(await db.collection("media.files").countDocuments(), 0);
+      assert.equal(await db.collection("media.chunks").countDocuments(), 0);
+      await assert.rejects(db.collection("users").updateOne({ _id: new ObjectId(alice) }, { $set: { coverFileId: "invalid" } }), e => e.code === 121);
+    });
+
     await check("Messagerie : pieces jointes privees, non-lus et lecture", async () => {
       attachment = (await request(a, "POST", "/api/media?name=test.png", png, 201, true)).fileId;
       await request(c, "GET", "/api/media/" + attachment, undefined, 403);
@@ -507,6 +575,7 @@ async function main() {
 
     await check("MongoDB : index compose, unicite, TTL et schema", async () => {
       const indexes = await db.collection("posts").indexes();
+      assert.deepEqual((await db.collection("users").indexes()).find(i => i.name === "idx_users_followers_cursor")?.key, { following: 1, _id: 1 });
       assert.deepEqual(indexes.find(i => i.name === "idx_posts_tags_date")?.key, { tags: 1, createdAt: -1, _id: -1 });
       assert.ok((await db.collection("likes").indexes()).some(i => i.unique && i.key.postId === 1 && i.key.userId === 1));
       const sessionIndexes = await db.collection("sessions").indexes();
@@ -526,7 +595,7 @@ async function main() {
       assert.ok(noticeIndexes.some(i => i.key.recipientId === 1 && i.key.readAt === 1));
       await assert.rejects(db.collection("notifications").insertOne({ type: "invalid" }), e => e.code === 121);
     });
-    console.log("\nRESULTAT : " + passed + "/16 groupes de tests reussis.");
+    console.log("\nRESULTAT : " + passed + "/18 groupes de tests reussis.");
   } finally {
     try {
       if (child) {
