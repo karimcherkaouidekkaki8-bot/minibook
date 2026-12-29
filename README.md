@@ -1,39 +1,59 @@
-# minibook — mini réseau social (projet MongoDB n°9, 4IIR EMSI)
+# MiniBook — réseau social (projet MongoDB n°9, 4IIR EMSI)
 
 Application web de type Facebook : comptes et connexion, fil d'actualité, profils, abonnements, posts avec photos/vidéos,
 likes, commentaires et messagerie privée avec pièces jointes. Tout est stocké dans MongoDB.
 
-**Repository :** `https://github.com/<votre-compte>/minibook` *(à remplacer par le vrai lien)*
+**Dépôt :** https://github.com/karimcherkaouidekkaki8-bot/minibook
+
+La version développée et testée avant intégration se trouve sur la branche `feature/ilyas`. Après validation et fusion, utiliser la branche de livraison retenue par l'équipe.
 
 ## Technologies et versions
 
 | Outil | Version |
 |---|---|
-| Node.js | 24 chez Karim (minimum requis : 20.19.0) |
+| Node.js | 24.x recommandé (minimum déclaré : 20.19.0) |
 | npm | celui fourni avec Node |
-| Express | ^4.19.2 |
+| Express | 4.x (version exacte dans `package-lock.json`) |
 | Driver MongoDB pour Node (`mongodb`) | 7.x (au moins 7.9.1, version exacte dans `package-lock.json`) |
-| MongoDB Server | Community 7.x ou 8.x *(vérifier avec `mongod --version` et compléter ici)* |
+| MongoDB Server | Community 7.x ou 8.x (vérifier la version installée avec `mongod --version` ou Compass) |
 | Interface | HTML + CSS + JavaScript pur (pas de framework) |
 | Mots de passe / sessions | module `crypto` de Node (scrypt, jeton de session hashé SHA-256) |
 | Photos / vidéos | GridFS (collections `media.files` et `media.chunks`) |
 
 ## Installation et lancement
 
+Prérequis : Git, Node.js avec npm et un serveur MongoDB démarré (Compass est facultatif).
+Depuis un terminal, pour reproduire la version avant fusion :
+
 ```bash
-git clone https://github.com/<votre-compte>/minibook.git
+git clone -b feature/ilyas https://github.com/karimcherkaouidekkaki8-bot/minibook.git
 cd minibook
-npm install
+npm ci
 ```
 
-1. Copiez `.env.example` en `.env` (PowerShell : `Copy-Item .env.example .env`) et adaptez-le si besoin.
-2. Préparez la base (voir plus bas) puis lancez :
+Après fusion, cloner la branche de livraison à la place. `npm ci` installe les versions exactes du fichier de verrouillage ; conserver ce fichier dans Git.
+
+Pour une première installation locale, les paramètres par défaut de `config.js` suffisent.
+Si nécessaire, copier `.env.example` en `.env` s'il existe ou créer un fichier `.env` contenant :
+
+```dotenv
+MONGO_URI=mongodb://localhost:27017
+MONGO_DB=social
+PORT=3000
+COOKIE_SECURE=false
+```
+
+Ne pas écraser un fichier .env existant. Utiliser une base vide distincte (par exemple `minibook_demo`) et un port libre pour une répétition sur un ordinateur qui possède déjà MiniBook.
 
 ```bash
+npm run setup-db
+npm test
 npm start
 ```
 
-Ouvrez http://localhost:3000.
+Ouvrir http://localhost:3000 (ou le port configuré) et créer un compte. L'import des données de démonstration ci-dessous est facultatif. Ne pas réimporter sur la base de travail.
+Sous Windows PowerShell, remplacer `npm` par `npm.cmd` si l'exécution des scripts PowerShell est bloquée.
+Arrêter le serveur avec Ctrl+C.
 
 ## Configuration MongoDB
 
@@ -69,7 +89,7 @@ photos/vidéos, fichier lourd non versionné), puis commit des fichiers `db-expo
 | `set-passwords.js` | Donne un mot de passe aux comptes de test |
 | `export-db.js` / `import-db.js` | Export et import JSON de la base |
 
-Collections : `users`, `posts`, `likes`, `comments`, `messages`, `notifications`, `bookmarks`, `sessions`, `media.files`, `media.chunks`.
+Collections : `users`, `posts`, `likes`, `comments`, `messages`, `notifications`, `bookmarks`, `sessions`, `blocks`, `reports`, `media.files`, `media.chunks`.
 
 ## Fonctionnalités
 
@@ -78,20 +98,23 @@ Collections : `users`, `posts`, `likes`, `comments`, `messages`, `notifications`
 - Fil d'actualité paginé, profils, suivre / ne plus suivre, suggestions, recherche de personnes
 - Posts avec texte, tags, photo ou vidéo (JPG/PNG/GIF/WEBP ≤ 8 Mo, MP4/WEBM ≤ 50 Mo, lecture vidéo par Range)
 - Likes et commentaires dans leurs propres collections, avec compteurs dans `posts`
-- Messagerie privée avec photos/vidéos, pastille de non-lus, mise à jour par polling (3 s)
+- Messagerie privée avec photos/vidéos, historique paginé, état de lecture et notifications en temps réel par SSE (actualisation HTTP de secours)
 - Validation `$jsonSchema`, index (dont TTL sur `sessions`, unique sur `likes`)
 - Explore : recherche paginée par texte et hashtag, filtres de média, tri, hashtags cliquables et classement des plus populaires
 - Saved : collection personnelle de publications enregistrées, indépendante des likes
 - Statistics : compteurs publics, publications par mois, auteurs les plus actifs et publications classées selon leurs interactions
 - Modification de la ville et de la biographie du profil connecté ; édition et suppression de ses propres commentaires
 - Photo de profil ajoutable, remplaçable et supprimable ; affichage des avatars dans les publications, commentaires, profils et messages
+- Modification des publications, notifications privées, liste des abonnés et abonnements, couverture GridFS
+- Paramètres du compte, changement du mot de passe et révocation des sessions
+- Blocage, signalements et modération réservée aux administrateurs
 - Interface responsive personnalisée (clair/sombre, préférence locale, navigation mobile, tableaux statistiques et messagerie)
 
 **Reste à faire / idées**
 - Tests de charge et tests de bout en bout dans un navigateur
 - Compléter les mesures de performance avec des tests de charge reproductibles
 - Supprimer / modifier un message
-- Temps réel avec WebSocket au lieu du polling ; notifications
+- Diffusion SSE distribuée pour un éventuel déploiement multi-instance
 - Protection CSRF dédiée, vérification d'email, HTTPS (`COOKIE_SECURE=true`)
 - Nettoyage des anciens fichiers médias orphelins plus fin, limites de débit sur les routes d'envoi
 
@@ -137,13 +160,13 @@ Le document utilisateur contient le champ optionnel `avatarFileId` (ObjectId). I
 - `DELETE /api/users/me/avatar` : retrait de la référence via `$unset`, puis suppression du fichier GridFS.
 - `GET /api/media/:id` : lecture de la photo actuelle par les utilisateurs connectés, sans modifier les règles des messages privés.
 - Le changement utilise `findOneAndUpdate` pour récupérer l'ancienne référence et supprimer l'ancien fichier ; le compte est identifié par sa session.
-- Les résultats API et les jointures `$lookup` exposent l'identifiant de la photo pour afficher un avatar cohérent. Sans photo (ou en cas d'erreur de chargement), l'initiale reste visible.
+- Les résultats API et les jointures `$lookup` exposent l'identifiant de la photo pour afficher un avatar cohérent. Sans photo personnelle, un portrait de démonstration ou un avatar par défaut est affiché ; l'initiale sert de secours en cas d'erreur de chargement.
 
 Lancer `npm run setup-db` pour actualiser le validateur des utilisateurs. Le contrôle de signature ne remplace pas un décodage complet ou une analyse antivirus. Un nettoyage périodique des fichiers de profil orphelins après une interruption reste à améliorer.
 
 ## Interface responsive
 
-Le thème visuel de MiniBook est indépendant de la base de données : variables CSS, mode clair/sombre et préférence dans `localStorage`. Sur petits écrans, la navigation conserve les six rubriques en bas de l'écran et la messagerie s'adapte à une colonne. Les photos PNG transparentes utilisent une surface opaque et masquent l'initiale après chargement réussi, avec un retour à l'initiale si l'image ne charge pas.
+Le thème visuel de MiniBook est indépendant de la base de données : variables CSS, mode clair/sombre et préférence dans `localStorage`. Sur petits écrans, la navigation affiche quatre rubriques principales et un menu More ; la messagerie s'adapte à une colonne. Les photos PNG transparentes utilisent une surface opaque et masquent l'initiale après chargement réussi, avec un retour à l'initiale si l'image ne charge pas.
 
 ## Avatars de profil et données de démonstration
 
@@ -190,11 +213,11 @@ L'index `idx_posts_content_text` utilise `default_language: "none"` : recherche 
 - `GET /api/posts/:id` : lien direct vers une publication (route `#/post/:id`).
 - Les nouveaux likes, commentaires et abonnements génèrent une notification pour le destinataire, jamais pour soi-même. Les notifications de likes retirés, commentaires supprimés, abonnements annulés et publications supprimées sont nettoyées.
 - `GET /api/notifications?before=<id>` : liste privée, pagination par curseur ObjectId (20 éléments), jointure avec les utilisateurs et avatars.
-- `GET /api/notifications/unread` : compteur privé ; actualisation côté navigateur toutes les 10 secondes.
+- `GET /api/notifications/unread` : compteur privé ; actualisation côté navigateur par SSE et requêtes HTTP de secours.
 - `PATCH /api/notifications/:id/read` : marquer une notification lue (idempotent), uniquement par le destinataire.
 - `POST /api/notifications/read-all` : marquer toutes ses notifications lues.
 
-La collection `notifications` utilise un schéma JSON et quatre index : clé d'événement unique, destinataire + identifiant descendant, destinataire + statut de lecture, et identifiant de publication pour le nettoyage. Lancer `npm run setup-db` avant de redémarrer après la mise à jour. Les événements anciens ne sont pas reconstitués. Le polling n'est pas du temps réel WebSocket. Les actions et les notifications sont écrites séparément (compatible MongoDB standalone) ; une interruption ou une écriture secondaire défaillante peut nécessiter une réconciliation ultérieure. Les erreurs de notification sont journalisées sans faire échouer une interaction déjà enregistrée.
+La collection `notifications` utilise un schéma JSON et quatre index : clé d'événement unique, destinataire + identifiant descendant, destinataire + statut de lecture, et identifiant de publication pour le nettoyage. Lancer `npm run setup-db` avant de redémarrer après la mise à jour. Les événements anciens ne sont pas reconstitués. La diffusion temps réel utilise SSE, et non WebSocket. Les actions et les notifications sont écrites séparément (compatible MongoDB standalone) ; une interruption ou une écriture secondaire défaillante peut nécessiter une réconciliation ultérieure. Les erreurs de notification sont journalisées sans faire échouer une interaction déjà enregistrée.
 
 Le flux de publications protège aussi les requêtes de pagination contre les doubles clics, ne fait avancer la page qu'après une réponse réussie et propose de réessayer en cas d'erreur.
 
@@ -254,9 +277,20 @@ Avec MongoDB local démarré et les dépendances installées, lancer :
 npm test
 ```
 
-Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée trois utilisateurs fictifs, exécute vingt-quatre groupes de tests API et MongoDB, puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
+Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée des utilisateurs fictifs, exécute vingt-quatre groupes de tests automatisés (HTML, API et MongoDB), puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
 
-Les vérifications couvrent l'authentification, le profil, les hashtags et leur pagination, les likes et commentaires, les agrégations statistiques, les photos GridFS, la messagerie privée, les index, la validation MongoDB, l'édition des publications, la confidentialité des notifications, les favoris privés, la recherche avancée, la révocation de sessions et le changement de mot de passe. Elles ne remplacent pas les tests visuels du navigateur ni un audit de sécurité complet.
+Les vérifications couvrent l'authentification, le profil, les hashtags et leur pagination, les likes et commentaires, les agrégations statistiques, les photos GridFS, la messagerie privée, les index, la validation MongoDB, l'édition des publications, la confidentialité des notifications, les favoris privés, la recherche avancée, la révocation de sessions, le changement de mot de passe, les relations, la gestion des couvertures, SSE, le blocage, les signalements, la modération et la syntaxe JavaScript de l'interface. Elles ne remplacent pas les tests visuels du navigateur ni un audit de sécurité complet.
+
+## Recette de livraison
+
+- Sur une installation indépendante : `npm ci`, puis `npm run setup-db`, `npm test` et `npm start`.
+- Vérifier que les 24 groupes de tests passent sur le dernier commit. Mesurer les dépendances installées avec `npm audit` ; un résultat sans vulnérabilité connue ne constitue pas un audit de sécurité complet.
+- Avec deux comptes de démonstration, vérifier inscription, connexion, publication avec média, commentaire, recherche, favori, abonnement, notification et réception de message sans rechargement manuel.
+- Vérifier le signalement et son traitement avec un compte administrateur de démonstration ; un membre ordinaire ne doit pas accéder aux routes de modération.
+- Contrôler l'interface sur mobile et ordinateur, dans les thèmes clair et sombre. Tester la navigation au clavier et les erreurs dans la console avec les extensions de navigateur désactivées.
+- Avant la fusion : vérifier `git status --short --branch`, conserver le code et le fichier de verrouillage versionnés, et s'assurer qu'aucun secret ni fichier .env n'est suivi par Git.
+
+La livraison est une application locale de projet académique. Le déploiement public, la récupération de mot de passe par email, les tests de charge, les tests navigateur automatisés complets et un audit de sécurité exhaustif ne sont pas inclus.
 
 ## Travailler à plusieurs avec Git
 
