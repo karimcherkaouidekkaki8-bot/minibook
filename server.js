@@ -34,7 +34,7 @@ app.use((req, res, next) => {
 app.use("/avatars", express.static(path.join(__dirname, "assets", "avatars"), { index: false, maxAge: "7d" }));
 
 const client = new MongoClient(URI);
-let users, posts, sessions, messages, mediaFiles, bucket, likes, comments, notifications, bookmarks;
+let users, posts, sessions, messages, mediaFiles, bucket, likes, comments, notifications, bookmarks, blocks, reports;
 // SSE : un flux par onglet, évènements sans contenu privé (simple invalidation).
 const liveClients = new Map();
 const LIVE_PER_USER = 8;
@@ -77,6 +77,22 @@ const wrap = (fn) => (req, res) =>
 
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const pageNumber = (q) => Math.min(10000, Math.max(1, parseInt(q, 10) || 1));
+const hiddenIds = u => u.hiddenIds || [];
+const isHidden = (u, id) => !!id && hiddenIds(u).some(v => v.equals(id));
+const visiblePost = (u, filter = {}) => ({ ...filter, $and: [{ authorId: { $nin: hiddenIds(u) } }] });
+const REPORT_REASONS = new Set(["spam", "harassment", "inappropriate", "other"]);
+async function blockIds(userId) {
+  const rows = await blocks.find({ $or: [{ blockerId: userId }, { blockedId: userId }] },
+    { projection: { blockerId: 1, blockedId: 1 } }).toArray();
+  return [...new Map(rows.map(b => {
+    const id = b.blockerId.equals(userId) ? b.blockedId : b.blockerId;
+    return [String(id), id];
+  })).values()];
+}
+function requireAdmin(req, res, next) {
+  if (req.user.role !== "admin") return res.status(403).json({ error: "Administrator access required." });
+  next();
+}
 
 // Ce que le navigateur a le droit de savoir sur un utilisateur (jamais le hash du mot de passe)
 const userView = (u, me) => ({
@@ -87,7 +103,7 @@ const userView = (u, me) => ({
   avatarFileId: u.avatarFileId || null,
   coverFileId: u.coverFileId || null,
   avatarKey: avatarKey(u),
-  ...(me && me._id.equals(u._id) ? { gender: genderOf(u.gender) } : {}),
+  ...(me && me._id.equals(u._id) ? { gender: genderOf(u.gender), role: u.role === "admin" ? "admin" : "member" } : {}),
   createdAt: u.createdAt,
   followersCount: u.followersCount || 0,
   followingCount: (u.following || []).length,
@@ -158,10 +174,11 @@ async function getPosts(match, me, page, options = {}) {
     { $sort: { savedAt: -1, _id: -1 } },
     { $lookup: { from: "posts", localField: "postId", foreignField: "_id", as: "post" } },
     { $unwind: "$post" },
+    { $match: { "post.authorId": { $nin: hiddenIds(me) } } },
     ...pagination,
     { $replaceRoot: { newRoot: "$post" } },
   ] : [
-    { $match: match },
+    { $match: visiblePost(me, match) },
     ...(options.relevance ? [
       { $addFields: { searchScore: { $meta: "textScore" } } },
       { $sort: { searchScore: -1, createdAt: -1, _id: -1 } },
@@ -212,7 +229,7 @@ async function getPosts(match, me, page, options = {}) {
 
   // Les 3 derniers commentaires de chaque post (collection comments, index postId + createdAt)
   const lastComments = await Promise.all(
-    ids.map((id) => comments.find({ postId: id }).sort({ createdAt: -1 }).limit(3).toArray())
+    ids.map((id) => comments.find({ postId: id, userId: { $nin: hiddenIds(me) } }).sort({ createdAt: -1 }).limit(3).toArray())
   );
   items.forEach((p, i) => {
     p.author = publicAvatar(p.author);
@@ -379,6 +396,7 @@ app.post(
       bio,
       city,
       gender,
+      role: "member", // Aucune valeur de rôle provenant du navigateur.
       createdAt: new Date(),
       following: [],
       followersCount: 0,
@@ -441,6 +459,135 @@ app.get("/api/auth/me", requireAuth, (req, res) =>
 // 5. Toutes les routes ci-dessous exigent d'être connecté (req.user)
 // =====================================================================
 app.use("/api", requireAuth);
+app.use("/api", (req, res, next) => { res.setHeader("Cache-Control", "no-store"); next(); });
+app.use("/api", async (req, res, next) => {
+  try { req.user.hiddenIds = await blockIds(req.user._id); next(); }
+  catch (e) { console.error(e); res.status(500).json({ error: "Server error" }); }
+});
+
+// Blocages : la relation est privée, mais rend les interactions indisponibles dans les deux sens.
+app.get("/api/account/blocks", wrap(async (req, res) => {
+  const rows = await blocks.aggregate([
+    { $match: { blockerId: req.user._id } },
+    { $sort: { _id: -1 } },
+    { $lookup: { from: "users", localField: "blockedId", foreignField: "_id", as: "target" } },
+    { $unwind: { path: "$target", preserveNullAndEmptyArrays: true } },
+    { $project: { blockedId: 1, createdAt: 1, "target.username": 1, "target.avatarFileId": 1,
+      "target.gender": 1, "target.demoAvatar": 1 } }
+  ]).toArray();
+  res.json(rows.map(row => ({ _id: row.blockedId, createdAt: row.createdAt,
+    ...publicAvatar(row.target || { username: "Unavailable account" }) })));
+}));
+async function removeFollow(from, to) {
+  const result = await users.updateOne({ _id: from, following: to }, { $pull: { following: to } });
+  if (result.modifiedCount) await users.updateOne({ _id: to, followersCount: { $gt: 0 } }, { $inc: { followersCount: -1 } });
+}
+function blockRefresh(a, b) {
+  for (const id of [a,b]) {
+    publishLive(id, "messages"); publishLive(id, "notifications");
+  }
+}
+app.put("/api/users/:id/block", wrap(async (req, res) => {
+  const id = oid(req.params.id), me = req.user._id;
+  if (!id || id.equals(me)) return res.status(400).json({ error: "Invalid account" });
+  if (!await users.findOne({ _id: id }, { projection: { _id: 1 } })) return res.status(404).json({ error: "User not found" });
+  const filter = { blockerId: me, blockedId: id };
+  try {
+    await blocks.updateOne(filter, { $setOnInsert: { ...filter, createdAt: new Date() } }, { upsert: true });
+  } catch (e) { if (e.code !== 11000) throw e; }
+  await removeFollow(me, id); await removeFollow(id, me);
+  await clearNotifications({ $or: [{ recipientId: me, actorId: id }, { recipientId: id, actorId: me }] });
+  blockRefresh(me, id);
+  res.json({ blocked: true });
+}));
+app.delete("/api/users/:id/block", wrap(async (req, res) => {
+  const id = oid(req.params.id);
+  if (!id || id.equals(req.user._id)) return res.status(400).json({ error: "Invalid account" });
+  await blocks.deleteOne({ blockerId: req.user._id, blockedId: id });
+  blockRefresh(req.user._id, id);
+  res.json({ blocked: false });
+}));
+
+// Signalements de publications et profils publics uniquement (jamais de messages privés).
+app.post("/api/reports", wrap(async (req, res) => {
+  const { targetType, targetId, reason, details = "" } = req.body || {};
+  const id = oid(targetId);
+  if (!id || !["post", "user"].includes(targetType) || !REPORT_REASONS.has(reason) ||
+      typeof details !== "string" || details.trim().length > 500)
+    return res.status(400).json({ error: "Choose a valid reason and enter at most 500 characters." });
+  const post = targetType === "post" ? await posts.findOne(visiblePost(req.user, { _id: id })) : null;
+  const ownerId = targetType === "post" ? post?.authorId : id;
+  if (!ownerId || isHidden(req.user, ownerId)) return res.status(404).json({ error: "Content not available" });
+  if (ownerId.equals(req.user._id)) return res.status(400).json({ error: "You cannot report your own content." });
+  const target = await users.findOne({ _id: ownerId }, { projection: { username: 1, bio: 1 } });
+  if (!target) return res.status(404).json({ error: "Content not available" });
+  const filter = { reporterId: req.user._id, targetType, targetId: id };
+  try {
+    const saved = await reports.updateOne(filter, { $setOnInsert: {
+      ...filter, ownerId, targetName: target.username,
+      excerpt: String(targetType === "post" ? post.content || (post.media ? "[Media publication]" : "") : target.bio || "").slice(0, 500),
+      reason, details: details.trim(), status: "pending", createdAt: new Date()
+    } }, { upsert: true });
+    res.status(saved.upsertedCount ? 201 : 200).json({ reported: true, duplicate: !saved.upsertedCount });
+  } catch (e) {
+    if (e.code === 11000) return res.json({ reported: true, duplicate: true });
+    throw e;
+  }
+}));
+app.get("/api/account/reports", wrap(async (req, res) => {
+  const items = await reports.find({ reporterId: req.user._id }, { projection: {
+    targetName: 1, targetType: 1, reason: 1, status: 1, createdAt: 1, reviewedAt: 1
+  } }).sort({ _id: -1 }).limit(50).toArray();
+  res.json(items);
+}));
+
+app.get("/api/admin/reports", requireAdmin, wrap(async (req, res) => {
+  const status = req.query.status || "pending";
+  const before = req.query.before === undefined ? null : oid(req.query.before);
+  if (!["pending", "resolved", "dismissed", "all"].includes(status) || (req.query.before !== undefined && !before))
+    return res.status(400).json({ error: "Invalid report filter" });
+  const filter = status === "all" ? {} : status === "pending" ? { status: { $in: ["pending", "processing"] } } : { status };
+  if (before) filter._id = { $lt: before };
+  const [items, pending, resolved, dismissed] = await Promise.all([
+    reports.find(filter, { projection: { reviewToken: 0 } }).sort({ _id: -1 }).limit(21).toArray(),
+    reports.countDocuments({ status: { $in: ["pending", "processing"] } }),
+    reports.countDocuments({ status: "resolved" }), reports.countDocuments({ status: "dismissed" })
+  ]);
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ pending, resolved, dismissed, items: items.slice(0,20).map(x => ({ ...x,
+    canReview: x.status === "pending" || (x.status === "processing" && x.reviewUntil <= new Date())
+  })), next: items.length > 20 ? items[19]._id : null });
+}));
+app.patch("/api/admin/reports/:id", requireAdmin, wrap(async (req, res) => {
+  const id = oid(req.params.id), action = req.body?.action;
+  if (!id || !["dismiss", "review", "remove"].includes(action)) return res.status(400).json({ error: "Invalid moderation action" });
+  const filter = { _id: id, $or: [{ status: "pending" }, { status: "processing", reviewUntil: { $lte: new Date() } }] };
+  if (action === "remove") filter.targetType = "post";
+  const token = crypto.randomBytes(16).toString("hex");
+  const report = await reports.findOneAndUpdate(filter,
+    { $set: { status: "processing", reviewToken: token, reviewUntil: new Date(Date.now() + 5*60*1000) } },
+    { returnDocument: "after" });
+  if (!report) return res.status(409).json({ error: "Report already reviewed, busy or incompatible action." });
+  try {
+    if (action === "remove") {
+      const removed = await posts.findOneAndDelete({ _id: report.targetId, authorId: report.ownerId });
+      // Idempotent : même si la publication a déjà été retirée, nettoyer les relations.
+      await cleanupPost(report.targetId);
+      if (removed?.media?.fileId && await mediaFiles.findOne({ _id: removed.media.fileId })) await bucket.delete(removed.media.fileId).catch(e => console.error("GridFS delete:", e.message));
+    }
+    const status = action === "dismiss" ? "dismissed" : "resolved";
+    const result = await reports.updateOne({ _id: id, reviewToken: token },
+      { $set: { status, decision: action, reviewedAt: new Date(), reviewedBy: req.user._id },
+        $unset: { reviewToken: "", reviewUntil: "" } });
+    if (!result.matchedCount) return res.status(409).json({ error: "Review lease expired." });
+    res.json({ status, decision: action });
+  } catch (e) {
+    await reports.updateOne({ _id: id, reviewToken: token },
+      { $set: { status: "pending" }, $unset: { reviewToken: "", reviewUntil: "" } }).catch(() => {});
+    throw e;
+  }
+}));
+
 
 // Flux authentifié par le même cookie HttpOnly que les requêtes HTTP.
 app.get("/api/events", (req, res) => {
@@ -562,7 +709,7 @@ app.get(
       return res.status(400).json({ error: "Search must contain at most 50 characters." });
     const q = (req.query.q || "").trim();
     const pattern = { $regex: escapeRegex(q), $options: "i" };
-    const filter = q ? { $or: [{ username: pattern }, { city: pattern }] } : {};
+    const filter = { _id: { $nin: hiddenIds(req.user) }, ...(q ? { $or: [{ username: pattern }, { city: pattern }] } : {}) };
     const query = users.find(filter, { projection: { passwordHash: 0, email: 0 } }).sort({ username: 1, _id: 1 });
     if (req.query.page === undefined) return res.json((await query.limit(50).toArray()).map(u => userView(u, req.user)));
     const size = 20;
@@ -608,7 +755,7 @@ app.get(
   "/api/users/:id",
   wrap(async (req, res) => {
     const id = oid(req.params.id);
-    const u = id ? await users.findOne({ _id: id }) : null;
+    const u = id && !isHidden(req.user, id) ? await users.findOne({ _id: id }) : null;
     if (!u) return res.status(404).json({ error: "User not found" });
     const postsCount = await posts.countDocuments({ authorId: u._id });
     res.json({ ...userView(u, req.user), postsCount });
@@ -624,12 +771,11 @@ app.get("/api/users/:id/connections", wrap(async (req, res) => {
   if (!id || !["followers", "following"].includes(kind) || (after !== undefined && !cursor)) {
     return res.status(400).json({ error: "Invalid connection list request" });
   }
-  const target = await users.findOne({ _id: id }, { projection: { username: 1, following: 1 } });
+  const target = !isHidden(req.user, id) && await users.findOne({ _id: id }, { projection: { username: 1, following: 1 } });
   if (!target) return res.status(404).json({ error: "User not found" });
-  const filter = kind === "followers" ? { following: id } : { _id: { $in: target.following || [] } };
+    const filter = kind === "followers" ? { following: id, _id: { $nin: hiddenIds(req.user) } } : { _id: { $in: target.following || [], $nin: hiddenIds(req.user) } };
   if (cursor) {
-    if (kind === "followers") filter._id = { $gt: cursor };
-    else filter._id.$gt = cursor;
+    filter._id.$gt = cursor;
   }
   const size = 20;
   const list = await users.find(filter, { projection: {
@@ -647,6 +793,7 @@ app.get(
   wrap(async (req, res) => {
     const id = oid(req.params.id);
     if (!id) return res.status(400).json({ error: "Invalid id" });
+    if (isHidden(req.user, id)) return res.status(404).json({ error: "User not found" });
     res.json(await getPosts({ authorId: id }, req.user, pageNumber(req.query.page)));
   })
 );
@@ -658,6 +805,7 @@ app.post(
     const target = oid(req.params.id);
     const meId = req.user._id;
     if (!target || target.equals(meId)) return res.status(400).json({ error: "Invalid request" });
+    if (isHidden(req.user, target)) return res.status(404).json({ error: "User not found" });
     const t0 = await users.findOne({ _id: target }, { projection: { _id: 1 } });
     if (!t0) return res.status(404).json({ error: "User not found" });
 
@@ -688,10 +836,10 @@ app.post(
 
 // Centre de notifications privé : curseur ObjectId stable, jointure vers l'acteur.
 app.get("/api/notifications/unread", wrap(async (req, res) => {
-  res.json({ count: await notifications.countDocuments({ recipientId: req.user._id, readAt: null }) });
+  res.json({ count: await notifications.countDocuments({ recipientId: req.user._id, readAt: null, actorId: { $nin: hiddenIds(req.user) } }) });
 }));
 app.get("/api/notifications", wrap(async (req, res) => {
-  const match = { recipientId: req.user._id };
+  const match = { recipientId: req.user._id, actorId: { $nin: hiddenIds(req.user) } };
   if (req.query.before !== undefined) {
     const before = oid(req.query.before);
     if (!before) return res.status(400).json({ error: "Invalid notification cursor" });
@@ -730,7 +878,7 @@ app.post("/api/notifications/read-all", wrap(async (req, res) => {
 app.get(
   "/api/suggestions",
   wrap(async (req, res) => {
-    const exclude = [...(req.user.following || []), req.user._id];
+    const exclude = [...(req.user.following || []), req.user._id, ...hiddenIds(req.user)];
     const list = await users
       .aggregate([{ $match: { _id: { $nin: exclude } } }, { $sample: { size: 5 } }])
       .toArray();
@@ -782,13 +930,13 @@ app.put("/api/posts/:id/saved", wrap(async (req, res) => {
   const postId = oid(req.params.id);
   if (!postId) return res.status(400).json({ error: "Invalid post id" });
   const filter = { userId: req.user._id, postId };
-  if (!await posts.findOne({ _id: postId }, { projection: { _id: 1 } }))
+  if (!await posts.findOne(visiblePost(req.user, { _id: postId }), { projection: { _id: 1 } }))
     return res.status(404).json({ error: "Publication no longer available" });
   try {
     await bookmarks.updateOne(filter, { $setOnInsert: { ...filter, savedAt: new Date() } }, { upsert: true });
   } catch (e) { if (e.code !== 11000) throw e; }
   // Fermer la fenetre de concurrence avec une suppression de publication.
-  if (!await posts.findOne({ _id: postId }, { projection: { _id: 1 } })) {
+  if (!await posts.findOne(visiblePost(req.user, { _id: postId }), { projection: { _id: 1 } })) {
     await bookmarks.deleteOne(filter);
     return res.status(404).json({ error: "Publication no longer available" });
   }
@@ -806,6 +954,7 @@ app.get(
   "/api/posts/trending-tags",
   wrap(async (req, res) => {
     const result = await posts.aggregate([
+      { $match: visiblePost(req.user) },
       { $unwind: "$tags" },
 
       {
@@ -872,6 +1021,7 @@ app.get(
               { $project: { _id: 0, month: "$_id", postsCount: 1 } }
             ],
             activeAuthors: [
+              { $match: visiblePost(req.user) },
               { $group: { _id: "$authorId", postsCount: { $sum: 1 } } },
               { $lookup: { from: "users", localField: "_id", foreignField: "_id", as: "author" } },
               { $unwind: "$author" },
@@ -880,6 +1030,7 @@ app.get(
               { $project: { _id: 0, authorId: "$_id", username: "$author.username", avatarFileId: "$author.avatarFileId", gender: "$author.gender", demoAvatar: "$author.demoAvatar", postsCount: 1 } }
             ],
             topPosts: [
+              { $match: visiblePost(req.user) },
               { $addFields: {
                 engagement: { $add: [ { $ifNull: ["$likesCount", 0] }, { $ifNull: ["$commentsCount", 0] } ] }
               } },
@@ -979,6 +1130,13 @@ app.patch("/api/posts/:id", wrap(async (req, res) => {
   res.json(updated);
 }));
 
+// Nettoyage idempotent après retrait par l'auteur ou par la modération.
+async function cleanupPost(postId) {
+  await likes.deleteMany({ postId }); await comments.deleteMany({ postId });
+  await bookmarks.deleteMany({ postId }); await clearNotifications({ postId });
+  const files = await mediaFiles.find({ "metadata.attachedTo.type": "post", "metadata.attachedTo.postId": postId }, { projection: { _id: 1 } }).toArray();
+  for (const file of files) await bucket.delete(file._id).catch(e => console.error("GridFS delete:", e.message));
+}
 // Supprimer mon post (le filtre authorId garantit qu'on ne supprime pas celui d'un autre)
 // Si le post contient une photo/vidéo, le fichier GridFS est supprimé aussi.
 app.delete(
@@ -988,13 +1146,9 @@ app.delete(
     if (!postId) return res.status(400).json({ error: "Invalid id" });
     const removed = await posts.findOneAndDelete({ _id: postId, authorId: req.user._id });
     if (!removed) return res.status(403).json({ error: "You can only delete your own posts" });
-    await likes.deleteMany({ postId });
-    await comments.deleteMany({ postId });
-    await bookmarks.deleteMany({ postId });
-    await clearNotifications({ postId });
-    if (removed.media && removed.media.fileId) {
-      await bucket.delete(removed.media.fileId).catch((e) => console.error("GridFS delete:", e.message));
-    }
+    await cleanupPost(postId);
+    // Compatibilité avec les fichiers historiques sans postId dans metadata.
+    if (removed.media?.fileId && await mediaFiles.findOne({ _id: removed.media.fileId })) await bucket.delete(removed.media.fileId).catch(e => console.error("GridFS delete:", e.message));
     res.json({ ok: true });
   })
 );
@@ -1007,7 +1161,7 @@ app.post(
     const postId = oid(req.params.id);
     const userId = req.user._id;
     if (!postId) return res.status(400).json({ error: "Invalid id" });
-    const exists = await posts.findOne({ _id: postId }, { projection: { authorId: 1 } });
+    const exists = await posts.findOne(visiblePost(req.user, { _id: postId }), { projection: { authorId: 1 } });
     if (!exists) return res.status(404).json({ error: "Post not found" });
 
     const had = await likes.findOne({ postId, userId }, { projection: { _id: 1 } });
@@ -1040,9 +1194,9 @@ app.get(
   wrap(async (req, res) => {
     const postId = oid(req.params.id);
     if (!postId) return res.status(400).json({ error: "Invalid id" });
-    const p = await posts.findOne({ _id: postId }, { projection: { _id: 1 } });
+    const p = await posts.findOne(visiblePost(req.user, { _id: postId }), { projection: { _id: 1 } });
     if (!p) return res.status(404).json({ error: "Post not found" });
-    const list = await comments.find({ postId }).sort({ createdAt: 1 }).toArray();
+    const list = await comments.find({ postId, userId: { $nin: hiddenIds(req.user) } }).sort({ createdAt: 1 }).toArray();
     await addUsernames(list);
     res.json(list);
   })
@@ -1055,7 +1209,7 @@ app.post(
     const postId = oid(req.params.id);
     const text = String(req.body.text || "").trim().slice(0, 500);
     if (!postId || !text) return res.status(400).json({ error: "Invalid comment" });
-    const p = await posts.findOne({ _id: postId }, { projection: { authorId: 1 } });
+    const p = await posts.findOne(visiblePost(req.user, { _id: postId }), { projection: { authorId: 1 } });
     if (!p) return res.status(404).json({ error: "Post not found" });
 
     const comment = { _id: new ObjectId(), postId, userId: req.user._id, text, createdAt: new Date() };
@@ -1081,6 +1235,7 @@ app.patch(
     if (!postId || !commentId || !text || text.length > 500) {
       return res.status(400).json({ error: "Invalid comment: enter 1 to 500 characters" });
     }
+    if (!await posts.findOne(visiblePost(req.user, { _id: postId }), { projection: { _id: 1 } })) return res.status(404).json({ error: "Post not found" });
     const updated = await comments.findOneAndUpdate(
       { _id: commentId, postId, userId: req.user._id },
       { $set: { text, editedAt: new Date() } },
@@ -1391,7 +1546,8 @@ app.get(
     const meta = f.metadata || {};
     const att = meta.attachedTo;
     const mine = meta.ownerId && meta.ownerId.equals(req.user._id);
-    const inPost = att && att.type === "post";
+    const inPost = att?.type === "post" && await posts.findOne(visiblePost(req.user,
+      { "media.fileId": f._id }), { projection: { _id: 1 } });
     const inMsg = att && att.type === "message" && (att.users || []).some((u) => u.equals(req.user._id));
     const inProfile = att?.type === "profile" && meta.ownerId && await users.findOne(
       { _id: meta.ownerId, avatarFileId: f._id }, { projection: { _id: 1 } }
@@ -1399,7 +1555,9 @@ app.get(
     const inCover = att?.type === "cover" && meta.ownerId && await users.findOne(
       { _id: meta.ownerId, coverFileId: f._id }, { projection: { _id: 1 } }
     );
-    if (!mine && !inPost && !inMsg && !inProfile && !inCover) return res.status(403).json({ error: "Forbidden" });
+    if (!mine && (isHidden(req.user, meta.ownerId) ||
+        (att?.type === "message" && (att.users || []).some(id => isHidden(req.user, id))) ||
+        (!inPost && !inMsg && !inProfile && !inCover))) return res.status(403).json({ error: "Forbidden" });
 
     const size = f.length;
     // Driver 7 : les nouveaux types MIME sont stockés dans metadata.
@@ -1409,7 +1567,7 @@ app.get(
       Object.prototype.hasOwnProperty.call(MEDIA_TYPES, contentType) ? contentType : "application/octet-stream"
     );
     res.setHeader("Accept-Ranges", "bytes");
-    res.setHeader("Cache-Control", ["profile", "cover"].includes(att?.type) ? "private, no-store" : "private, max-age=3600");
+    res.setHeader("Cache-Control", "private, no-store");
     if (size === 0) return res.status(200).end();
 
     const range = parseRange(req.headers.range, size);
@@ -1456,7 +1614,7 @@ app.get(
     const me = req.user._id;
     const rows = await messages
       .aggregate([
-        { $match: { $or: [{ senderId: me }, { recipientId: me }] } },
+        { $match: { $or: [{ senderId: me }, { recipientId: me }], senderId: { $nin: hiddenIds(req.user) }, recipientId: { $nin: hiddenIds(req.user) } } },
         { $sort: { createdAt: -1, _id: -1 } },
         {
           $group: {
@@ -1504,7 +1662,7 @@ app.get(
 app.get(
   "/api/messages/unread",
   wrap(async (req, res) => {
-    const count = await messages.countDocuments({ recipientId: req.user._id, readAt: null });
+    const count = await messages.countDocuments({ recipientId: req.user._id, readAt: null, senderId: { $nin: hiddenIds(req.user) } });
     res.json({ count });
   })
 );
@@ -1515,6 +1673,7 @@ app.get(
 app.get("/api/messages/:userId", wrap(async (req, res) => {
   const otherId = oid(req.params.userId);
   if (!otherId || otherId.equals(req.user._id)) return res.status(400).json({ error: "Invalid id" });
+  if (isHidden(req.user, otherId)) return res.status(404).json({ error: "Conversation unavailable" });
   const other = await users.findOne({ _id: otherId }, { projection: { username: 1, avatarFileId: 1, gender: 1, demoAvatar: 1 } });
   if (!other) return res.status(404).json({ error: "User not found" });
   const key = conversationKey(req.user._id, otherId);
@@ -1562,6 +1721,7 @@ app.post(
     const text = String(req.body.text || "").trim().slice(0, 1000);
     const mediaId = req.body.mediaId ? String(req.body.mediaId) : null;
     if (!to || to.equals(req.user._id)) return res.status(400).json({ error: "Invalid recipient" });
+    if (isHidden(req.user, to)) return res.status(404).json({ error: "Conversation unavailable" });
     if (!text && !mediaId) return res.status(400).json({ error: "Write something or add a photo/video" });
     const target = await users.findOne({ _id: to }, { projection: { _id: 1 } });
     if (!target) return res.status(404).json({ error: "User not found" });
@@ -1607,6 +1767,8 @@ async function main() {
   comments = db.collection("comments");
   notifications = db.collection("notifications");
   bookmarks = db.collection("bookmarks");
+  blocks = db.collection("blocks");
+  reports = db.collection("reports");
   mediaFiles = db.collection("media.files");
   bucket = new GridFSBucket(db, { bucketName: "media" });
 
@@ -1633,6 +1795,11 @@ async function main() {
   await bookmarks.createIndex({ userId: 1, postId: 1 }, { unique: true });
   await bookmarks.createIndex({ userId: 1, savedAt: -1, _id: -1 });
   await bookmarks.createIndex({ postId: 1 });
+  await blocks.createIndex({ blockerId: 1, blockedId: 1 }, { unique: true });
+  await blocks.createIndex({ blockedId: 1, blockerId: 1 });
+  await reports.createIndex({ reporterId: 1, targetType: 1, targetId: 1 }, { unique: true });
+  await reports.createIndex({ status: 1, _id: -1 });
+  await reports.createIndex({ reporterId: 1, _id: -1 });
   await posts.createIndex({ content: "text" }, { name: "idx_posts_content_text", default_language: "none" });
 
   // Ménage : fichiers envoyés mais jamais attachés (plus d'1 jour) = orphelins, on les supprime

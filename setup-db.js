@@ -12,6 +12,7 @@ const usersValidator = {
       username: { bsonType: "string", minLength: 3, maxLength: 30 },
       email: { bsonType: "string", maxLength: 100 },
       passwordHash: { bsonType: "string" },
+      role: { enum: ["member", "admin"] },
       credentialVersion: { bsonType: "string", pattern: "^[0-9a-f]{32}$" },
       passwordChangedAt: { bsonType: "date" },
       bio: { bsonType: "string", maxLength: 200 },
@@ -127,6 +128,24 @@ const bookmarksValidator = {
   },
 };
 
+const blocksValidator = { $jsonSchema: {
+  bsonType: "object", required: ["blockerId", "blockedId", "createdAt"],
+  properties: { blockerId: { bsonType: "objectId" }, blockedId: { bsonType: "objectId" }, createdAt: { bsonType: "date" } }
+} };
+const reportsValidator = { $jsonSchema: {
+  bsonType: "object", required: ["reporterId", "targetType", "targetId", "ownerId", "targetName", "excerpt", "reason", "details", "status", "createdAt"],
+  properties: {
+    reporterId: { bsonType: "objectId" }, ownerId: { bsonType: "objectId" }, targetId: { bsonType: "objectId" },
+    targetType: { enum: ["post", "user"] }, targetName: { bsonType: "string", maxLength: 30 },
+    excerpt: { bsonType: "string", maxLength: 500 }, details: { bsonType: "string", maxLength: 500 },
+    reason: { enum: ["spam", "harassment", "inappropriate", "other"] },
+    status: { enum: ["pending", "processing", "resolved", "dismissed"] }, createdAt: { bsonType: "date" },
+    reviewedAt: { bsonType: "date" }, reviewedBy: { bsonType: "objectId" },
+    decision: { enum: ["dismiss", "review", "remove"] },
+    reviewToken: { bsonType: "string", pattern: "^[a-f0-9]{32}$" }, reviewUntil: { bsonType: "date" }
+  }
+} };
+
 const messagesValidator = {
   $jsonSchema: {
     bsonType: "object",
@@ -214,6 +233,18 @@ console.log("posts: hashtag search index ready");
   await bookmarks.createIndex({ userId: 1, savedAt: -1, _id: -1 });
   await bookmarks.createIndex({ postId: 1 });
   console.log("bookmarks: validator + 3 indexes ready");
+
+  for (const [name, validator] of [["blocks", blocksValidator], ["reports", reportsValidator]]) {
+    if (existing.includes(name)) await db.command({ collMod: name, validator });
+    else await db.createCollection(name, { validator });
+  }
+  const blocks = db.collection("blocks"), reports = db.collection("reports");
+  await blocks.createIndex({ blockerId: 1, blockedId: 1 }, { unique: true });
+  await blocks.createIndex({ blockedId: 1, blockerId: 1 });
+  await reports.createIndex({ reporterId: 1, targetType: 1, targetId: 1 }, { unique: true });
+  await reports.createIndex({ status: 1, _id: -1 });
+  await reports.createIndex({ reporterId: 1, _id: -1 });
+  console.log("blocks + reports: validators and indexes ready");
 
   // GridFS crée media.files / media.chunks tout seul au premier envoi ; on prépare ses index
   await db.collection("media.files").createIndex({ filename: 1, uploadDate: 1 });

@@ -223,6 +223,21 @@ Le serveur Express expose `GET /api/events` (Server-Sent Events) derrière le mi
 
 La messagerie affiche les messages lus/non lus (Sent/Read), empêche le double envoi concurrent et permet de charger l'historique par pages de 50. Le curseur `before=<messageId>` est validé dans la conversation concernée, avec tri stable date + ObjectId et index `idx_messages_history`. La lecture ne marque pas un message arrivé après le dernier message récupéré. Le centre de notifications réactualise sa première page automatiquement ; les anciennes pages restent accessibles via Load more. Le mode dégradé et la reconnexion synchronisent les messages récents sans doublon.
 
+## Blocage, signalements et administration
+
+Depuis un profil, **Block** masque les profils, publications, commentaires, médias et conversations entre les deux comptes et retire les deux abonnements éventuels. Les messages et favoris existants ne sont pas supprimés ; ils redeviennent accessibles après déblocage, mais les abonnements ne sont pas restaurés. Les compteurs globaux restent des agrégats de la plateforme. Settings permet de consulter et débloquer ses propres comptes bloqués. Les fichiers protégés et réponses API ne sont pas mis en cache. Les opérations concurrentes déjà en cours au moment du blocage peuvent se terminer.
+
+**Report** permet de signaler une publication ou un profil avec motif et complément facultatif. Un compte ne peut pas signaler son propre contenu ni créer plusieurs signalements identiques. Settings affiche les cinquante derniers signalements du compte, avec leur statut. Les schémas MongoDB et index uniques garantissent la structure et l'unicité des collections `blocks` et `reports`.
+
+Après `npm run setup-db`, un responsable ayant accès au serveur peut attribuer ou retirer le rôle d'administrateur à un compte existant, avec son nom exact :
+
+```bash
+node scripts/set-admin.cjs --grant mon_compte
+node scripts/set-admin.cjs --revoke mon_compte
+```
+
+Vérifier la base configurée avant d'exécuter ces commandes. Les comptes existants sans rôle et les nouveaux inscrits sont membres ordinaires. Aucun formulaire public n'autorise l'élévation de privilèges. La rubrique **Moderation**, visible aux administrateurs, utilise des routes contrôlées côté serveur : file paginée, compteurs par statut, classement sans suite, traitement et retrait de publication (suppression en cascade des interactions, favoris, notifications et média). Les décisions conservent l'identifiant du modérateur et l'horodatage ; la prise en charge conditionnelle limite les conflits entre modérateurs. Les messages privés ne sont pas accessibles par ces routes. Cette version ne suspend pas les comptes et ne comporte pas de recours ; un signalement de profil peut être examiné ou classé sans suite. Le traitement n'est pas transactionnel sur plusieurs collections, et les fichiers déjà téléchargés ne peuvent pas être rappelés.
+
 ## Tests d'intégration locaux
 
 Avec MongoDB local démarré et les dépendances installées, lancer :
@@ -231,7 +246,7 @@ Avec MongoDB local démarré et les dépendances installées, lancer :
 npm test
 ```
 
-Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée trois utilisateurs fictifs, exécute vingt groupes de tests API et MongoDB, puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
+Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée trois utilisateurs fictifs, exécute vingt-trois groupes de tests API et MongoDB, puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
 
 Les vérifications couvrent l'authentification, le profil, les hashtags et leur pagination, les likes et commentaires, les agrégations statistiques, les photos GridFS, la messagerie privée, les index, la validation MongoDB, l'édition des publications, la confidentialité des notifications, les favoris privés, la recherche avancée, la révocation de sessions et le changement de mot de passe. Elles ne remplacent pas les tests visuels du navigateur ni un audit de sécurité complet.
 

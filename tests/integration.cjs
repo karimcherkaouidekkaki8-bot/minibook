@@ -579,6 +579,110 @@ async function main() {
       } finally { for (const s of streams) s.close(); }
     });
 
+    await check("Blocage : isolation mutuelle, messages, recherche, medias et deblocage", async () => {
+      const route = "/api/users/" + bob + "/block";
+      const mediaId = (await request(b, "POST", "/api/media?name=block.png", png, 201, true)).fileId;
+      const id = (await request(b, "POST", "/api/posts", { content: "Test blocage", tags: "blocktest", mediaId }, 201))._id;
+      await request(a, "PUT", "/api/posts/" + id + "/saved");
+      const ensureFollow = async (session, other) => {
+        if (!(await request(session, "GET", "/api/users/" + other)).isFollowing)
+          await request(session, "POST", "/api/users/" + other + "/follow");
+      };
+      await ensureFollow(a, bob); await ensureFollow(b, alice);
+      assert.deepEqual(await request(a, "GET", "/api/media/" + mediaId), png);
+      await request({}, "PUT", route, undefined, 401);
+      await request(a, "PUT", "/api/users/" + alice + "/block", undefined, 400);
+      await request(a, "PUT", route); await request(a, "PUT", route);
+      assert.equal(await db.collection("blocks").countDocuments(), 1);
+      assert.equal((await request(a, "GET", "/api/account/blocks"))[0]._id, bob);
+      assert.equal((await request(b, "GET", "/api/account/blocks")).length, 0);
+      for (const [session, other] of [[a, bob], [b, alice]]) {
+        await request(session, "GET", "/api/users/" + other, undefined, 404);
+        await request(session, "GET", "/api/messages/" + other, undefined, 404);
+        await request(session, "POST", "/api/messages", { to: other, text: "blocked" }, 404);
+        await request(session, "POST", "/api/users/" + other + "/follow", undefined, 404);
+        await request(session, "GET", "/api/users/" + other + "/connections?kind=followers", undefined, 404);
+        assert.ok(!(await request(session, "GET", "/api/conversations")).some(x => x.other._id === other));
+        const doc = await db.collection("users").findOne({ _id: new ObjectId(other) });
+        assert.ok(!(doc.following || []).some(x => x.equals(session === a ? alice : bob)));
+      }
+      await request(a, "GET", "/api/posts/" + id, undefined, 404);
+      await request(a, "POST", "/api/posts/" + id + "/like", undefined, 404);
+      await request(a, "POST", "/api/posts/" + id + "/comments", { text: "blocked" }, 404);
+      await request(a, "PUT", "/api/posts/" + id + "/saved", undefined, 404);
+      assert.equal((await request(a, "GET", "/api/posts/search?tag=blocktest")).items.length, 0);
+      assert.ok(!(await request(a, "GET", "/api/users?q=bob_test")).some(x => x._id === bob));
+      assert.ok(!(await request(a, "GET", "/api/saved")).items.some(x => x._id === id));
+      await request(a, "GET", "/api/media/" + mediaId, undefined, 403);
+      assert.equal((await request(c, "GET", "/api/posts/" + id))._id, id);
+      assert.deepEqual(await request(c, "GET", "/api/media/" + mediaId), png);
+      await request(b, "DELETE", "/api/users/" + alice + "/block");
+      await request(a, "GET", "/api/users/" + bob, undefined, 404);
+      await request(a, "DELETE", route); await request(a, "DELETE", route);
+      assert.equal(await db.collection("blocks").countDocuments(), 0);
+      assert.equal((await request(a, "GET", "/api/users/" + bob)).isFollowing, false);
+      assert.equal((await request(a, "GET", "/api/posts/" + id))._id, id);
+      await request(a, "GET", "/api/messages/" + bob);
+      await request(b, "DELETE", "/api/posts/" + id);
+    });
+
+    let moderatedPost, moderatedMedia;
+    await check("Signalements : validation, unicite, confidentialite et roles", async () => {
+      moderatedMedia = (await request(b, "POST", "/api/media?name=moderation.png", png, 201, true)).fileId;
+      moderatedPost = (await request(b, "POST", "/api/posts", { content: "Moderation test", mediaId: moderatedMedia }, 201))._id;
+      await request(a, "POST", "/api/posts/" + moderatedPost + "/like");
+      await request(a, "POST", "/api/posts/" + moderatedPost + "/comments", { text: "Test" }, 201);
+      await request(a, "PUT", "/api/posts/" + moderatedPost + "/saved");
+      const payload = { targetType: "post", targetId: moderatedPost, reason: "spam", details: "Test" };
+      await request({}, "POST", "/api/reports", payload, 401);
+      await request(a, "POST", "/api/reports", { ...payload, reason: "invalid" }, 400);
+      await request(b, "POST", "/api/reports", payload, 400);
+      await request(a, "POST", "/api/reports", payload, 201);
+      assert.equal((await request(a, "POST", "/api/reports", payload)).duplicate, true);
+      await request(c, "POST", "/api/reports", payload, 201);
+      await request(a, "POST", "/api/reports", { targetType: "user", targetId: bob, reason: "other" }, 201);
+      assert.equal((await request(a, "GET", "/api/account/reports")).length, 2);
+      assert.equal((await request(b, "GET", "/api/account/reports")).length, 0);
+      assert.equal((await request(c, "GET", "/api/account/reports")).length, 1);
+      await request(a, "PATCH", "/api/users/me/profile", { role: "admin", city: "Sale" });
+      assert.equal((await request(a, "GET", "/api/auth/me")).role, "member");
+      assert.equal((await request(b, "GET", "/api/users/" + alice)).role, undefined);
+      await request(a, "GET", "/api/admin/reports", undefined, 403);
+      const report = (await request(a, "GET", "/api/account/reports"))[0];
+      assert.equal(report.reporterId, undefined);
+      await request(a, "PATCH", "/api/admin/reports/" + report._id, { action: "remove" }, 403);
+    });
+
+    await check("Administration : traitement autorise, audit, cascade et revocation", async () => {
+      const charlie = (await request(c, "GET", "/api/auth/me"))._id;
+      await db.collection("users").updateOne({ _id: new ObjectId(charlie) }, { $set: { role: "admin" } });
+      assert.equal((await request(c, "GET", "/api/auth/me")).role, "admin");
+      assert.equal((await request(a, "GET", "/api/users/" + charlie)).role, undefined);
+      const list = await request(c, "GET", "/api/admin/reports");
+      assert.equal(list.pending, 3);
+      const first = list.items.find(r => r.targetType === "post" && r.reporterId === alice);
+      const second = list.items.find(r => r.targetType === "post" && r.reporterId === charlie);
+      const user = list.items.find(r => r.targetType === "user");
+      assert.ok(first && second && user);
+      const decide = (r, action, status = 200) => request(c, "PATCH", "/api/admin/reports/" + r._id, { action }, status);
+      await decide(user, "remove", 409);
+      assert.equal((await decide(first, "remove")).status, "resolved");
+      await decide(first, "remove", 409);
+      await request(a, "GET", "/api/posts/" + moderatedPost, undefined, 404);
+      await request(a, "GET", "/api/media/" + moderatedMedia, undefined, 404);
+      for (const coll of ["likes", "comments", "bookmarks", "notifications"]) {
+        assert.equal(await db.collection(coll).countDocuments({ postId: new ObjectId(moderatedPost) }), 0);
+      }
+      assert.equal((await decide(second, "dismiss")).status, "dismissed");
+      assert.equal((await decide(user, "review")).status, "resolved");
+      const after = await request(c, "GET", "/api/admin/reports?status=all");
+      assert.equal(after.pending, 0); assert.equal(after.resolved, 2); assert.equal(after.dismissed, 1);
+      assert.ok(after.items.every(r => r.reviewedBy === charlie && r.reviewedAt && !r.reviewToken));
+      assert.ok((await request(a, "GET", "/api/account/reports")).every(r => r.status === "resolved" && !r.reviewedBy));
+      await db.collection("users").updateOne({ _id: new ObjectId(charlie) }, { $set: { role: "member" } });
+      await request(c, "GET", "/api/admin/reports", undefined, 403);
+    });
+
     await check("Sessions du compte : confidentialite et deconnexion des autres sessions", async () => {
       const route = "/api/account/sessions";
       await request({}, "GET", route, undefined, 401);
@@ -670,13 +774,18 @@ async function main() {
       assert.ok(savedIndexes.some(i => i.key.userId === 1 && i.key.savedAt === -1 && i.key._id === -1));
       assert.ok(savedIndexes.some(i => i.key.postId === 1 && !i.key.userId));
       await assert.rejects(db.collection("bookmarks").insertOne({ postId: new ObjectId() }), e => e.code === 121);
+      assert.ok((await db.collection("blocks").indexes()).some(i => i.unique && i.key.blockerId === 1 && i.key.blockedId === 1));
+      assert.ok((await db.collection("reports").indexes()).some(i => i.unique && i.key.reporterId === 1 && i.key.targetType === 1 && i.key.targetId === 1));
+      await assert.rejects(db.collection("blocks").insertOne({ blockerId: new ObjectId() }), e => e.code === 121);
+      await assert.rejects(db.collection("reports").insertOne({ status: "invalid" }), e => e.code === 121);
+      await assert.rejects(db.collection("users").updateOne({ _id: new ObjectId(alice) }, { $set: { role: "owner" } }), e => e.code === 121);
       const noticeIndexes = await db.collection("notifications").indexes();
       assert.ok(noticeIndexes.some(i => i.unique && i.key.eventKey === 1));
       assert.ok(noticeIndexes.some(i => i.key.recipientId === 1 && i.key._id === -1));
       assert.ok(noticeIndexes.some(i => i.key.recipientId === 1 && i.key.readAt === 1));
       await assert.rejects(db.collection("notifications").insertOne({ type: "invalid" }), e => e.code === 121);
     });
-    console.log("\nRESULTAT : " + passed + "/20 groupes de tests reussis.");
+    console.log("\nRESULTAT : " + passed + "/23 groupes de tests reussis.");
   } finally {
     try {
       if (child) {
