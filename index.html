@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>minibook</title>
+  <title>MiniBook</title>
+  <meta name="description" content="MiniBook — connect with your community.">
   <link rel="icon" type="image/svg+xml" sizes="any" href="/favicon.svg">
   <style>
     :root {
@@ -332,27 +333,102 @@
       .authbox { padding: 23px; }
       .page-title { font-size: 24px; }
     }
-    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
+    /* Final accessibility and responsive refinements. */
+    .ui-icon { display: inline-block; flex: none; width: 19px; height: 19px; vertical-align: middle; }
+    .nav-icon { width: 24px; height: 24px; }
+    .nav-icon .ui-icon { width: 20px; height: 20px; }
+    .btn.with-icon, .link { display: inline-flex; align-items: center; justify-content: center; gap: 7px; }
+    .btn.with-icon .ui-icon, .link .ui-icon { width: 16px; height: 16px; }
+    .nav-primary, .nav-secondary { display: flex; flex-direction: column; }
+    .nav-secondary { border-top: 1px solid var(--line); padding-top: 5px; margin-top: 5px; }
+    .nav-more { display: none; }
+    @media (min-width: 801px) { #left { max-height: calc(100vh - 110px); overflow-y: auto; scrollbar-width: thin; } .nav-secondary a[href="#/settings"] { display: none; } }
+    .nav a, .nav-more { text-decoration: none; }
+    .skip-link { position: fixed; left: 12px; top: -80px; padding: 10px 14px; border-radius: 8px; background: var(--surface); color: var(--accent-ink); z-index: 30; border: 1px solid var(--accent); }
+    .skip-link:focus { top: 10px; }
+    #main:focus { outline: none; }
+    .search-submit { flex: none; padding: 9px 11px; }
+    .search-submit .ui-icon { width: 17px; height: 17px; }
+    #search { position: relative; gap: 0; }
+    #search input { padding-right: 44px; }
+    #search .search-submit { position: absolute; right: 3px; top: 50%; transform: translateY(-50%); border: 0; background: transparent; color: var(--muted); cursor: pointer; border-radius: 18px; }
+    .notice-card { text-align: center; padding: 30px 20px; }
+    .notice-card h2 { margin: 8px 0; font-size: 19px; }
+    .notice-card > .ui-icon { width: 32px; height: 32px; color: var(--accent-ink); }
+    .notice-card p { margin: 8px auto 18px; max-width: 420px; }
+    .notice-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+    .loading-card { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 30px 18px; color: var(--muted); }
+    .spinner { width: 18px; height: 18px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; flex: none; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .composer-foot { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 6px; }
+    .composer-foot .near-limit { color: var(--danger); font-weight: 650; }
+    .date-time { white-space: normal; }
+    .mobile-thread-back { display: none; }
+    .media-error { background: var(--soft); border: 1px solid var(--line); padding: 18px; border-radius: 12px; color: var(--muted); text-align: center; margin: 12px 0; }
+    .net-status { position: sticky; top: 0; padding: 8px 15px; text-align: center; background: var(--danger-bg); color: var(--danger); font-size: 13px; font-weight: 650; z-index: 8; }
+    .phead h1 { font-size: 27px; margin: 8px 0 3px; letter-spacing: -.65px; line-height: 1.2; }
+    .post .acts .ui-icon { width: 17px; height: 17px; }
+    #boot { max-width: 460px; margin: 56px auto; padding: 0 20px; }
+    @media (max-width: 800px) {
+      html { scroll-padding-top: 128px; scroll-padding-bottom: 84px; }
+      #layout, #layout.wide { padding-bottom: calc(80px + env(safe-area-inset-bottom)); }
+      #left .nav { display: block; }
+      .nav-primary { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; }
+      .nav-secondary { display: none; position: absolute; bottom: calc(100% + 8px); left: 10px; right: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); box-shadow: 0 5px 28px #0003; }
+      .nav.expanded .nav-secondary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
+      .nav-more { display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 3px; background: transparent; border: 0; color: var(--muted); border-radius: 11px; min-height: 49px; font-size: 11px; font-weight: 600; cursor: pointer; padding: 4px 2px; }
+      .nav-more.on, .nav-more[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent-ink); }
+      .nav a .nav-icon, .nav-more .nav-icon { width: 21px; height: 21px; }
+      .nav .badge { right: 3px; top: 0; }
+      .nav-label { line-height: 1.1; }
+      #toast { bottom: calc(72px + env(safe-area-inset-bottom)); }
+      .mobile-thread-back { display: inline-flex; margin-bottom: 10px; align-items: center; gap: 6px; }
+      .msgs.thread-open .conversation-card, .msgs:not(.thread-open) .thread-card { display: none; }
+      .log { height: clamp(210px, 49dvh, 530px); }
+    }
+    @media (max-width: 540px) {
+      .logo { font-size: 19px; }
+      .logo-word { display: none; }
+      #top .inner { grid-template-columns: minmax(32px,1fr) auto auto; }
+      #who .btn, #themeToggle { min-height: 37px; }
+      .post .acts { gap: 3px; }
+      .post .acts .link { gap: 4px; font-size: 12px; min-height: 44px; }
+      .post .acts .ui-icon { width: 16px; height: 16px; }
+      .post-head { gap: 8px; }
+      .post-tools { gap: 3px; }
+      .post-tools .btn { padding: 7px; }
+      .post-tools .btn .ui-icon { width: 14px; height: 14px; }
+      .composer .row .btn { flex: 1; min-width: 84px; }
+      .composer .row input { flex-basis: 100%; }
+      .composer .row { gap: 8px; }
+      .nav-primary { gap: 2px; }
+      .nav-primary .nav-label { font-size: 10px; overflow-wrap: anywhere; }
+      .nav-secondary a { min-height: 56px; }
+    }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
   </style>
 </head>
 <body>
-  <div id="top">
+  <a class="skip-link" href="#main" id="skipMain" hidden>Skip to main content</a>
+  <div id="netStatus" class="net-status" role="status" hidden>You are offline. Reconnect to continue.</div>
+  <header id="top">
     <div class="inner">
-      <a class="logo" href="#/" aria-label="MiniBook home"><span class="logo-mark" aria-hidden="true">m</span>minibook</a>
-      <form id="search" hidden role="search"><input id="q" type="search" aria-label="Search people by name or city" placeholder="Search people or city" maxlength="50"></form>
+      <a class="logo" href="#/" aria-label="MiniBook home"><span class="logo-mark" aria-hidden="true">m</span><span class="logo-word">minibook</span></a>
+      <form id="search" hidden role="search"><input id="q" type="search" aria-label="Search people by name or city" placeholder="Search people or city" maxlength="50"><button class="search-submit" id="searchSubmit" type="submit" aria-label="Search people" title="Search people">Search</button></form>
       <span class="spacer"></span>
       <button id="themeToggle" type="button" class="btn light small" aria-pressed="false">Dark</button>
       <span id="who" hidden><span class="who-label">Signed in as <b id="whoName"></b></span><a id="settingsLink" class="btn light small settings-link" href="#/settings" aria-label="Settings" title="Settings"><span aria-hidden="true">⚙</span><span class="settings-label">Settings</span></a><button type="button" class="btn light small" id="logout">Log out</button></span>
     </div>
-  </div>
+  </header>
 
+  <div id="boot"><div class="card loading-card" role="status"><span class="spinner" aria-hidden="true"></span>Opening MiniBook…</div></div>
   <div id="auth" hidden>
     <div class="authbox">
       <h1 class="authlogo">Welcome to MiniBook</h1>
       <p class="muted center">Sign in or create an account to connect with your community.</p>
       <div class="tabs">
-        <button type="button" class="tab on" id="tabLogin">Log in</button>
-        <button type="button" class="tab" id="tabRegister">Create account</button>
+        <button type="button" class="tab on" id="tabLogin" aria-pressed="true">Log in</button>
+        <button type="button" class="tab" id="tabRegister" aria-pressed="false">Create account</button>
       </div>
       <p id="authError" class="autherr" role="alert" hidden></p>
 
@@ -364,7 +440,7 @@
 
       <form id="registerForm" hidden>
         <label class="field"><span>Username (3-30: letters, digits, _)</span><input id="regUser" autocomplete="username" minlength="3" maxlength="30" pattern="[A-Za-z0-9_]+" required></label>
-        <label class="field"><span>Email</span><input id="regEmail" type="email" autocomplete="email" required></label>
+        <label class="field"><span>Email</span><input id="regEmail" type="email" autocomplete="email" maxlength="100" required></label>
         <label class="field"><span>Password (8 characters minimum)</span><input id="regPw" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
         <label class="field"><span>Gender (optional)</span>
           <select id="regGender" aria-describedby="regGenderHelp">
@@ -383,7 +459,7 @@
 
   <div id="layout" hidden>
     <aside id="left" aria-label="Main navigation"></aside>
-    <main id="main"></main>
+    <main id="main" tabindex="-1"></main>
     <aside id="right" aria-label="Suggested people"></aside>
   </div>
   <div id="toast" role="alert" hidden></div>
@@ -391,12 +467,56 @@
   <script>
     const $ = (id) => document.getElementById(id);
 
+    // Original, lightweight inline line icons. No external font or icon request.
+    const ICONS = {
+      home: "M3 10 12 3l9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z",
+      explore: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M16.5 7.5 14 14l-6.5 2.5L10 10z",
+      bookmark: "M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z",
+      chart: "M4 19V5 M4 19h16 M8 15v-4 M12 15V8 M16 15V5 M20 15V9",
+      user: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M4 21v-2a8 8 0 0 1 16 0v2",
+      users: "M9 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M2 21v-2a7 7 0 0 1 14 0v2 M17 4a4 4 0 0 1 0 8 M19 14a6 6 0 0 1 3 5v2",
+      bell: "M18 8a6 6 0 0 0-12 0c0 7-3 8-3 9h18c0-1-3-2-3-9 M10 21h4",
+      message: "M3 4h18v13H9l-6 4z M7 8h10 M7 12h7",
+      shield: "M12 2 21 6v6c0 5-4 8-9 10-5-2-9-5-9-10V6z M8 12l3 3 5-6",
+      more: "M5 12h.1 M12 12h.1 M19 12h.1",
+      settings: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z M10 2h4l1 3 3 1 3-1 2 4-2 3 1 3-2 4-3-1-3 1-1 3h-4l-1-3-3-1-3 1-2-4 2-3-1-3 2-4 3 1 3-1z",
+      search: "M10 17a7 7 0 1 0 0-14 7 7 0 0 0 0 14z M15 15l6 6",
+      moon: "M20.5 15.8A9 9 0 0 1 8.2 3.5 9 9 0 1 0 20.5 15.8z",
+      sun: "M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z M12 2v2 M12 20v2 M2 12h2 M20 12h2 M5 5l1.5 1.5 M17.5 17.5 19 19 M5 19l1.5-1.5 M17.5 6.5 19 5",
+      heart: "M20.8 5.6a5.6 5.6 0 0 0-8 .2L12 7l-.8-1.2a5.6 5.6 0 0 0-8-.2c-2 2.3-1.7 5.5.3 7.5L12 21l8.5-7.9c2-2 2.3-5.2.3-7.5z",
+      comment: "M21 11a9 9 0 0 1-9 9 10 10 0 0 1-4-.8L3 21l1.8-5A9 9 0 1 1 21 11z",
+      image: "M3 4h18v16H3z M7 9a2 2 0 1 0 4 0 2 2 0 0 0-4 0z M3 18l6-5 3 3 4-5 5 6",
+      flag: "M5 22V3 M5 4c5-4 9 4 15 0v12c-6 4-10-4-15 0",
+      back: "M19 12H5 M11 6l-6 6 6 6",
+      alert: "M12 3 2 21h20z M12 9v4 M12 17h.1",
+      check: "M5 12l4 4L19 6"
+    };
+    function icon(name, filled = false) {
+      const el = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      for (const [key, val] of Object.entries({ viewBox: "0 0 24 24", fill: filled ? "currentColor" : "none", stroke: "currentColor", "stroke-width": name === "more" ? "3.6" : "1.8", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true", focusable: "false", class: "ui-icon" })) el.setAttribute(key, val);
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("d", ICONS[name] || ICONS.more);
+      el.append(path); return el;
+    }
+    function iconLabel(el, name, label, filled = false) {
+      el.replaceChildren(icon(name, filled), document.createTextNode(label));
+      return el;
+    }
+    $("searchSubmit").replaceChildren(icon("search"));
+    $("settingsLink").firstElementChild.replaceChildren(icon("settings"));
+    $("skipMain").addEventListener("click", ev => { ev.preventDefault(); $("main").focus(); });
+    const updateNetwork = () => { $("netStatus").hidden = navigator.onLine; };
+    window.addEventListener("online", updateNetwork);
+    window.addEventListener("offline", updateNetwork);
+    updateNetwork();
+
     // Local UI preference only: no account or database changes.
     function setTheme(theme, persist = false) {
       const dark = theme === "dark";
       document.documentElement.dataset.theme = dark ? "dark" : "light";
       const button = $("themeToggle");
-      button.textContent = dark ? "Light" : "Dark";
+      button.classList.add("with-icon");
+      iconLabel(button, dark ? "sun" : "moon", dark ? "Light" : "Dark");
       button.title = dark ? "Switch to light mode" : "Switch to dark mode";
       button.setAttribute("aria-label", button.title);
       button.setAttribute("aria-pressed", String(dark));
@@ -481,11 +601,15 @@
 
     async function api(url, opts) {
       const revision = authRevision;
-      const r = await fetch(url, { cache: "no-store", ...opts });
-      const data = await r.json().catch(() => ({}));
+      let r;
+      try {
+        r = await fetch(url, { cache: "no-store", ...opts });
+      } catch (_) { throw new Error("Unable to connect to MiniBook. Check your connection and try again."); }
+      const data = await r.json().catch(() => null);
       if (r.status === 401 && !url.startsWith("/api/auth/") && state.me && revision === authRevision)
         showAuth("Your session has expired. Please log in again.");
-      if (!r.ok) { const e = new Error(data.error || "Error " + r.status); e.status = r.status; throw e; }
+      if (!r.ok) { const e = new Error(data?.error || "Request failed (" + r.status + ")."); e.status = r.status; throw e; }
+      if (data === null) throw new Error("Unexpected response from MiniBook. Please try again.");
       return data;
     }
     const send = (url, body) =>
@@ -500,6 +624,13 @@
       toastTimer = setTimeout(() => (t.hidden = true), 4000);
     }
 
+    function notice(title, detail, retry = null, href = "#/", linkText = "Go to home") {
+      return h("section", { className: "card notice-card", role: "status" }, icon("alert"),
+        h("h2", { textContent: title }), h("p", { className: "muted", textContent: detail }),
+        h("div", { className: "notice-actions" },
+          retry ? h("button", { className: "btn", type: "button", textContent: "Try again", onclick: retry }) : null,
+          h("a", { className: "btn light", href, textContent: linkText })));
+    }
     function timeAgo(iso) {
       const s = Math.max(1, Math.floor((Date.now() - new Date(iso)) / 1000));
       if (s < 60) return "just now";
@@ -508,7 +639,7 @@
       const hr = Math.floor(m / 60);
       if (hr < 24) return hr + " h ago";
       const d = Math.floor(hr / 24);
-      return d + (d === 1 ? " day ago" : " days ago");
+      return d > 30 ? new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : d + (d === 1 ? " day ago" : " days ago");
     }
 
     const isDemoAvatar = (key) => typeof key === "string" && /^portrait-(0[1-9]|1[0-2])$/.test(key);
@@ -551,7 +682,7 @@
     });
 
     function reportButton(type, id) {
-      return h("button", { className: "btn light small", type: "button", textContent: "Report", onclick: () => openReport(type, id) });
+      return iconLabel(h("button", { className: "btn light small with-icon", type: "button", title: "Report content", onclick: () => openReport(type, id) }), "flag", "Report");
     }
     function openReport(type, id) {
       const reason = h("select", { required: true },
@@ -627,22 +758,27 @@
     // Shows a photo or a video stored in MongoDB (GridFS); the server streams it from /api/media/<id>
     function mediaEl(m) {
       const src = "/api/media/" + m.fileId;
-      return m.kind === "video"
-        ? h("video", { className: "media", src, controls: true, preload: "metadata" })
-        : h("img", { className: "media", src, loading: "lazy", alt: "" });
+      const media = m.kind === "video"
+        ? h("video", { className: "media", src, controls: true, playsInline: true, preload: "metadata", ariaLabel: "Attached video" })
+        : h("img", { className: "media", src, loading: "lazy", alt: "Attached image" });
+      media.addEventListener("error", () => {
+        if (media.isConnected) media.replaceWith(h("p", { className: "media-error", textContent: "Media unavailable." }));
+      }, { once: true });
+      return media;
     }
 
     // File chooser with preview. The file is uploaded as soon as it is chosen; fileId() gives its id.
     function mediaPicker() {
       const input = h("input", { type: "file", accept: ALLOWED_MEDIA.join(","), hidden: true });
-      const btn = h("button", { type: "button", className: "btn light small", textContent: "📷 Photo / Video" });
-      const status = h("span", { className: "muted" });
+      const btn = iconLabel(h("button", { type: "button", className: "btn light small with-icon" }), "image", "Photo / Video");
+      const status = h("span", { className: "muted", role: "status" });
       const preview = h("div", { className: "preview", hidden: true });
       const el = h("div", { className: "picker" }, input, btn, status, h("div", {}, preview));
       const st = { fileId: null, uploading: false, xhr: null, url: null };
 
       function reset() {
-        if (st.xhr) st.xhr.abort();
+        const old = st.xhr; st.xhr = null;
+        if (old) old.abort();
         if (st.url) URL.revokeObjectURL(st.url);
         st.fileId = null; st.uploading = false; st.xhr = null; st.url = null;
         input.value = "";
@@ -673,15 +809,17 @@
         xhr.open("POST", "/api/media?name=" + encodeURIComponent(f.name));
         xhr.setRequestHeader("Content-Type", f.type);
         xhr.upload.onprogress = (e) => {
+          if (st.xhr !== xhr) return;
           if (e.lengthComputable) status.textContent = "Uploading " + Math.round((e.loaded / e.total) * 100) + "%";
         };
         xhr.onload = () => {
+          if (st.xhr !== xhr) return;
           let d = {};
           try { d = JSON.parse(xhr.responseText); } catch (e) { /* not JSON */ }
           if (xhr.status === 201) { st.uploading = false; st.fileId = d.fileId; status.textContent = "Ready ✓"; }
           else { reset(); showError(new Error(d.error || "Upload failed")); }
         };
-        xhr.onerror = () => { reset(); showError(new Error("Upload failed")); };
+        xhr.onerror = () => { if (st.xhr === xhr) { reset(); showError(new Error("Upload failed")); } };
         xhr.send(f);
       });
 
@@ -743,10 +881,10 @@
       const likesEl = h("span");
       const commentsEl = h("span");
       const paint = () => {
-        likeBtn.textContent = p.liked ? "Unlike" : "Like";
+        iconLabel(likeBtn, "heart", p.liked ? "Unlike" : "Like", !!p.liked);
         likeBtn.className = "link" + (p.liked ? " on" : "");
         likeBtn.setAttribute("aria-pressed", String(!!p.liked));
-        saveBtn.textContent = p.saved ? "Saved" : "Save";
+        iconLabel(saveBtn, "bookmark", p.saved ? "Saved" : "Save", !!p.saved);
         saveBtn.className = "link" + (p.saved ? " on" : "");
         saveBtn.setAttribute("aria-pressed", String(!!p.saved));
         saveBtn.title = p.saved ? "Remove from saved publications" : "Save privately";
@@ -860,7 +998,7 @@
               body: JSON.stringify({ content: text.value, tags: editTags.value }) });
             p.content = r.content; p.tags = r.tags; p.editedAt = r.editedAt;
             content.textContent = p.content;
-            tags.replaceChildren(...p.tags.map(tagLink));
+            tags.replaceChildren(...p.tags.map(tagLink)); tags.hidden = !p.tags.length;
             edited.hidden = false; closeEditor();
           } catch (e) { showError(e); }
           finally { save.disabled = cancel.disabled = delBtn.disabled = text.disabled = editTags.disabled = false; }
@@ -886,14 +1024,15 @@
         p.media ? mediaEl(p.media) : null,
         tags,
         h("div", { className: "stats" }, likesEl, commentsEl),
-        h("div", { className: "acts" }, likeBtn, h("button", { className: "link", textContent: "Comment", onclick: () => input.focus() }), saveBtn),
+        h("div", { className: "acts" }, likeBtn, iconLabel(h("button", { className: "link", type: "button", onclick: () => input.focus() }), "comment", "Comment"), saveBtn),
         viewAll, list, form);
     }
 
     // A paginated list of posts. buildUrl(page) gives the API url.
     function postList(buildUrl, emptyText, removeOnUnsaved = false) {
       const list = h("div");
-      const empty = h("p", { className: "muted center", textContent: emptyText, hidden: true });
+      const empty = h("p", { className: "card muted center", role: "status", textContent: emptyText, hidden: true });
+      const waiting = h("div", { className: "card loading-card", role: "status" }, h("span", { className: "spinner", ariaHidden: "true" }), "Loading publications…");
       const more = h("button", { className: "btn light more", textContent: "Load more", hidden: true });
       let page = 0, loading = false, version = 0, retryReset = false;
       async function load(reset) {
@@ -903,22 +1042,25 @@
         try {
           const d = await api(buildUrl(next));
           if (request !== version) return;
+          waiting.hidden = true;
           if (reset) list.replaceChildren();
           d.items.forEach((p) => list.append(renderPost(p, () => load(true), removeOnUnsaved ? () => load(true) : null)));
           page = next; retryReset = false;
           more.hidden = !d.hasMore;
-          empty.hidden = list.children.length > 0;
+          empty.textContent = emptyText; empty.hidden = list.children.length > 0;
           more.textContent = "Load more";
         } catch (e) {
           if (request !== version) return;
-          retryReset = reset; more.hidden = false; more.textContent = "Retry"; showError(e);
+          waiting.hidden = true; retryReset = reset; more.hidden = false; more.textContent = "Retry";
+          if (!list.children.length) { empty.textContent = "Could not load publications. Try again below."; empty.hidden = false; }
+          showError(e);
         } finally {
           if (request === version) { loading = false; more.disabled = false; }
         }
       }
       more.addEventListener("click", () => load(retryReset || page === 0));
       load(true);
-      return { el: h("div", {}, list, empty, more), reload: () => load(true) };
+      return { el: h("div", {}, waiting, list, empty, more), reload: () => load(true) };
     }
 
     function composer(onPosted) {
@@ -926,10 +1068,15 @@
       const tags = h("input", { placeholder: "Up to 5 tags (comma separated)", ariaLabel: "Publication hashtags", maxLength: 1000 });
       const share = h("button", { className: "btn", type: "submit", textContent: "Share" });
       const picker = mediaPicker();
+      const counter = h("span", { className: "muted", textContent: "0 / 500", ariaLabel: "Characters used" });
+      ta.addEventListener("input", () => {
+        counter.textContent = ta.value.length + " / 500";
+        counter.classList.toggle("near-limit", ta.value.length >= 470);
+      });
       const form = h("form", { className: "card composer" },
         h("div", { className: "compose-head" },
           avatar(state.meUser, 40),
-          h("h3", { textContent: "Create a publication" })), ta, picker.el,
+          h("h3", { textContent: "Create a publication" })), ta, h("div", { className: "composer-foot" }, counter), picker.el,
         h("div", { className: "row" }, tags, share));
       form.addEventListener("submit", async (ev) => {
         ev.preventDefault();
@@ -938,7 +1085,7 @@
         share.disabled = true;
         try {
           await send("/api/posts", { content: ta.value, tags: tags.value, mediaId: picker.fileId() });
-          ta.value = ""; tags.value = ""; picker.reset();
+          ta.value = ""; tags.value = ""; counter.textContent = "0 / 500"; counter.classList.remove("near-limit"); picker.reset();
           onPosted();
         } catch (e) { showError(e); }
         finally { share.disabled = false; }
@@ -1304,7 +1451,7 @@
         cover.cover,
         h("div", { className: "pavatar" }, avatar(u, 90)),
         h("div", { className: "phead" },
-          h("div", {}, h("h2", { textContent: u.username }), h("div", { className: "muted", textContent: info }), h("p", { textContent: u.bio || "" })),
+          h("div", {}, h("h1", { textContent: u.username }), h("div", { className: "muted", textContent: info }), u.bio ? h("p", { textContent: u.bio }) : null),
           h("div", { className: "mini" }, fb, msgButton(u), editButton, u.isMe ? null : reportButton("user", u._id), blockButton(u))),
         !u.avatarFileId && isDemoAvatar(u.avatarKey) ? h("p", { className: "muted", textContent: "Illustrative demo portrait" }) : null,
         cover.status,
@@ -1460,7 +1607,7 @@
       if (n.status === "fulfilled") notificationCount = n.value.count;
       for (const [id, count] of [["unreadBadge", unreadCount], ["notificationBadge", notificationCount]]) {
         const b = $(id);
-        if (b) { b.textContent = count > 99 ? "99+" : count; b.hidden = !count; b.title = count + " unread"; }
+        if (b) { b.textContent = count > 99 ? "99+" : count; b.hidden = !count; b.title = count + " unread"; b.setAttribute("aria-label", count + " unread"); }
       }
     }
 
@@ -1477,7 +1624,7 @@
     // otherId = null: only the list of conversations; otherwise the conversation with that user.
     // SSE notifie le navigateur ; les données sont relues via les API protégées.
     async function pageMessages(main, otherId) {
-      const convBox = h("div", { className: "card" });
+      const convBox = h("div", { className: "card conversation-card" });
       const threadBox = h("div", { className: "card thread-card" });
       main.append(h("h1", { className: "page-title", textContent: "Messages" }), h("div", { className: "msgs" + (otherId ? " thread-open" : "") }, convBox, threadBox));
       const convRow = r => {
@@ -1520,6 +1667,7 @@
         threadBox.append(h("p", { className: "muted center", textContent: "Select a conversation, or open someone's profile and click Message." }));
         return;
       }
+      threadBox.append(iconLabel(h("a", { className: "mobile-thread-back", href: "#/messages" }), "back", "Conversations"));
       const endpoint = "/api/messages/" + otherId;
       const log = h("div", { className: "log" });
       const older = h("button", { className: "btn light small message-history", type: "button", textContent: "Load older messages", hidden: true });
@@ -1573,7 +1721,7 @@
           if (previous || !hasFetched || !rows.size) hasOlder = data.hasOlder;
           hasFetched = true; form.hidden = false; empty.textContent = "No messages yet. Say hello!";
           if (!threadBox.querySelector(".chat-partner")) {
-            threadBox.prepend(h("div", { className: "post-head chat-partner" }, avatar(data.other, 36), profileLink(data.other._id, data.other.username)));
+            threadBox.querySelector(".mobile-thread-back").after(h("div", { className: "post-head chat-partner" }, avatar(data.other, 36), profileLink(data.other._id, data.other.username)));
           }
           merge(data.messages);
           if (previous) log.scrollTop = oldTop + log.scrollHeight - oldHeight;
@@ -1838,17 +1986,53 @@
     }
 
     // ---------- side columns ----------
-    function navLink(href, label, glyph, on, suffix = null) {
+    function navLink(href, label, symbol, on, suffix = null) {
       const a = h("a", { href, className: on ? "on" : "" },
-        h("span", { className: "nav-icon", ariaHidden: "true", textContent: glyph }),
+        h("span", { className: "nav-icon", ariaHidden: "true" }, icon(symbol)),
         h("span", { className: "nav-label", textContent: label }), suffix);
       if (on) a.setAttribute("aria-current", "page");
       return a;
     }
+    function navBadge(id, count) {
+      return h("span", { id, className: "badge", textContent: count > 99 ? "99+" : count,
+        ariaLabel: count + " unread", hidden: !count });
+    }
+    function setMobileMenu(open, restoreFocus = false) {
+      const nav = $("left").querySelector(".nav");
+      const button = $("moreNav");
+      if (!nav || !button) return;
+      nav.classList.toggle("expanded", open);
+      button.setAttribute("aria-expanded", String(open));
+      if (restoreFocus) button.focus();
+    }
+    document.addEventListener("keydown", ev => {
+      if (ev.key === "Escape" && $("moreNav")?.getAttribute("aria-expanded") === "true") setMobileMenu(false, true);
+    });
+    document.addEventListener("click", ev => {
+      if ($("moreNav")?.getAttribute("aria-expanded") === "true" && !$("left").contains(ev.target)) setMobileMenu(false);
+    });
+    window.matchMedia("(max-width: 800px)").addEventListener("change", () => setMobileMenu(false));
 
     function renderLeft(path) {
       const u = state.meUser;
       const mine = "/profile/" + u._id;
+      const secondary = h("div", { id: "secondaryNav", className: "nav-secondary" },
+        navLink("#/saved", "Saved", "bookmark", path === "/saved"),
+        navLink("#/stats", "Statistics", "chart", path === "/stats"),
+        navLink("#" + mine, "My profile", "user", path === mine || path.startsWith(mine + "/")),
+        navLink("#/people", "People", "users", path === "/people"),
+        navLink("#/settings", "Settings", "settings", path === "/settings"),
+        u.role === "admin" ? navLink("#/admin", "Moderation", "shield", path === "/admin") : null);
+      const more = h("button", { id: "moreNav", type: "button", className: "nav-more" + (secondary.querySelector(".on") ? " on" : "") },
+        h("span", { className: "nav-icon", ariaHidden: "true" }, icon("more")), h("span", { className: "nav-label", textContent: "More" }));
+      more.setAttribute("aria-expanded", "false");
+      more.setAttribute("aria-controls", "secondaryNav");
+      more.addEventListener("click", () => {
+        const open = more.getAttribute("aria-expanded") !== "true";
+        setMobileMenu(open);
+        if (open) secondary.querySelector("a")?.focus();
+      });
+      secondary.addEventListener("click", ev => { if (ev.target.closest("a")) setMobileMenu(false); });
       $("left").replaceChildren(
         h("div", { className: "card account-card" },
           h("a", { href: "#" + mine, className: "mini" },
@@ -1857,17 +2041,12 @@
               h("span", { className: "name", textContent: u.username }),
               h("span", { className: "muted", textContent: "View profile" })))),
         h("nav", { className: "card nav", ariaLabel: "MiniBook" },
-          navLink("#/", "Home", "⌂", path === "/"),
-          navLink("#/explore", "Explore", "#", path === "/explore"),
-          navLink("#/saved", "Saved", "▱", path === "/saved"),
-          navLink("#/stats", "Statistics", "▥", path === "/stats"),
-          navLink("#" + mine, "My profile", "◉", (path === mine || path.startsWith(mine + "/"))),
-          navLink("#/people", "People", "♙", path === "/people"),
-          navLink("#/notifications", "Notifications", "🔔︎", path === "/notifications",
-            h("span", { id: "notificationBadge", className: "badge", textContent: notificationCount, hidden: !notificationCount })),
-          navLink("#/messages", "Messages", "✉", path.startsWith("/messages"),
-            h("span", { id: "unreadBadge", className: "badge", textContent: unreadCount, hidden: !unreadCount })),
-          u.role === "admin" ? navLink("#/admin", "Moderation", "⚑", path === "/admin") : null));
+          h("div", { className: "nav-primary" },
+            navLink("#/", "Home", "home", path === "/"),
+            navLink("#/explore", "Explore", "explore", path === "/explore"),
+            navLink("#/notifications", "Notifications", "bell", path === "/notifications", navBadge("notificationBadge", notificationCount)),
+            navLink("#/messages", "Messages", "message", path.startsWith("/messages"), navBadge("unreadBadge", unreadCount)),
+            more), secondary));
     }
 
     let suggestionsVersion = 0;
@@ -1888,7 +2067,7 @@
     }
 
     // ---------- routing ----------
-    async function route() {
+    async function route(moveFocus = false) {
       if (!state.me) return;
       const [rawPath, query] = location.hash.slice(1).split("?");
       const path = rawPath || "/";
@@ -1896,6 +2075,13 @@
       livePage = null;
       const main = h("div");
       $("main").replaceChildren(main);
+      const loading = h("div", { className: "card loading-card", role: "status" }, h("span", { className: "spinner", ariaHidden: "true" }), "Loading…");
+      main.append(loading);
+      const pageName = ({ "/": "Home", "/explore": "Explore", "/saved": "Saved", "/stats": "Statistics", "/settings": "Settings", "/admin": "Moderation", "/people": "People", "/notifications": "Notifications" })[path] ||
+        (path.startsWith("/profile/") ? "Profile" : path.startsWith("/messages") ? "Messages" : path.startsWith("/post/") ? "Publication" : "Page not found");
+      document.title = pageName + " | MiniBook";
+      if (path !== "/people") $("q").value = "";
+      if (moveFocus) $("main").focus({ preventScroll: true });
       currentList = null;
       $("layout").classList.toggle("wide", path.startsWith("/messages") || path === "/settings" || path === "/admin");
       renderLeft(path);
@@ -1917,8 +2103,13 @@
         }
         else if (path === "/people") { $("q").value = params.get("q") || ""; await pagePeople(main, params.get("q") || ""); }
         else if (path === "/messages" || path.startsWith("/messages/")) await pageMessages(main, path.split("/")[2] || null);
-        else main.append(h("div", { className: "card", textContent: "Page not found." }));
-      } catch (e) { if (main.isConnected) showError(e); }
+        else main.append(notice("Page not found", "This address does not match a MiniBook page."));
+      } catch (e) {
+        if (main.isConnected) main.replaceChildren(notice(
+          e.status === 404 ? "Content unavailable" : "Could not open this page",
+          e.status === 404 ? "It may have been removed or you may not have access." : e.message,
+          e.status === 404 ? null : () => route()));
+      } finally { loading.remove(); }
       if (!main.isConnected) return;
       if (!path.startsWith("/messages") && path !== "/settings" && path !== "/admin") loadSuggestions();
       refreshUnread();
@@ -1941,6 +2132,8 @@
       stopLive();
       $("main").replaceChildren(); $("left").replaceChildren(); $("right").replaceChildren();
       $("layout").hidden = true; $("who").hidden = true; $("search").hidden = true; $("auth").hidden = false;
+      $("boot").hidden = true; $("skipMain").hidden = true;
+      document.title = "Log in | MiniBook";
       authError(msg, success);
     }
 
@@ -1949,6 +2142,7 @@
       authRevision++;
       state.me = user._id; state.meUser = user;
       $("auth").hidden = true; $("layout").hidden = false; $("search").hidden = false;
+      $("boot").hidden = true; $("skipMain").hidden = false;
       $("whoName").textContent = user.username; $("who").hidden = false;
       authError("");
       clearInterval(unreadTimer);
@@ -1968,22 +2162,39 @@
       $("loginForm").hidden = !login; $("registerForm").hidden = login;
       $("tabLogin").className = "tab" + (login ? " on" : "");
       $("tabRegister").className = "tab" + (login ? "" : " on");
+      $("tabLogin").setAttribute("aria-pressed", String(login)); $("tabRegister").setAttribute("aria-pressed", String(!login));
       authError("");
     }
     $("tabLogin").addEventListener("click", () => pickTab("login"));
     $("tabRegister").addEventListener("click", () => pickTab("register"));
 
+    let authBusy = false;
+    function authSubmit(form, message) {
+      const btn = form.querySelector('button[type="submit"]');
+      if (btn.disabled || authBusy) return null;
+      authBusy = true; $("tabLogin").disabled = $("tabRegister").disabled = true;
+      const label = btn.textContent;
+      btn.disabled = true; btn.textContent = message; form.setAttribute("aria-busy", "true");
+      return () => { authBusy = false; $("tabLogin").disabled = $("tabRegister").disabled = false; btn.disabled = false; btn.textContent = label; form.removeAttribute("aria-busy"); };
+    }
     $("loginForm").addEventListener("submit", async (ev) => {
       ev.preventDefault();
+      const finish = authSubmit(ev.currentTarget, "Signing in…");
+      if (!finish) return;
+      authError("");
       try {
         const u = await send("/api/auth/login", { identifier: $("loginId").value, password: $("loginPw").value });
         $("loginPw").value = "";
         startApp(u);
       } catch (e) { authError(e.message); }
+      finally { finish(); }
     });
 
     $("registerForm").addEventListener("submit", async (ev) => {
       ev.preventDefault();
+      const finish = authSubmit(ev.currentTarget, "Creating account…");
+      if (!finish) return;
+      authError("");
       try {
         const u = await send("/api/auth/register", {
           username: $("regUser").value, email: $("regEmail").value, password: $("regPw").value,
@@ -1992,24 +2203,35 @@
         $("regPw").value = "";
         startApp(u);
       } catch (e) { authError(e.message); }
+      finally { finish(); }
     });
 
     $("logout").addEventListener("click", async () => {
-      try { await send("/api/auth/logout", {}); } catch (e) { /* we leave anyway */ }
-      showAuth();
-      location.hash = "#/";
+      const button = $("logout");
+      if (button.disabled) return;
+      button.disabled = true;
+      try {
+        await send("/api/auth/logout", {});
+        showAuth();
+        location.hash = "#/";
+      } catch (e) {
+        // Do not claim logout when the cookie could not be revoked.
+        if (e.status === 401) { showAuth(); location.hash = "#/"; }
+        else showError(new Error("Could not log out. Reconnect and try again."));
+      } finally { button.disabled = false; }
     });
 
     // ---------- routing ----------
-    window.addEventListener("hashchange", () => { window.scrollTo(0, 0); route(); });
+    window.addEventListener("hashchange", () => { window.scrollTo(0, 0); route(true); });
     $("search").addEventListener("submit", (ev) => {
       ev.preventDefault();
-      location.hash = "#/people?q=" + encodeURIComponent($("q").value.trim());
+      const target = "#/people?q=" + encodeURIComponent($("q").value.trim());
+      if (location.hash === target) route(true); else location.hash = target;
     });
 
     // On page load: are we still logged in? (the browser sends the session cookie by itself)
     (async function init() {
-      try { startApp(await api("/api/auth/me")); } catch (e) { showAuth(); }
+      try { startApp(await api("/api/auth/me")); } catch (e) { showAuth(e.status === 401 ? "" : e.message); }
     })();
   </script>
 </body>

@@ -6,6 +6,7 @@ const { mkdtempSync, rmSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const net = require("node:net");
+const vm = require("node:vm");
 const { MongoClient, ObjectId } = require("mongodb");
 
 const root = path.resolve(__dirname, "..");
@@ -101,6 +102,26 @@ async function main() {
 
     const a = {}, b = {}, c = {};
     let alice, bob, post, comment, avatar, attachment;
+    await check("Interface : document HTML, ressources et syntaxe JavaScript", async () => {
+      const response = await fetch(base + "/");
+      assert.equal(response.status, 200);
+      assert.match(response.headers.get("content-type") || "", /^text\/html/);
+      const html = await response.text();
+      assert.match(html, /<html lang="en">/);
+      assert.match(html, /<meta name="viewport"/);
+      assert.match(html, /<main id="main" tabindex="-1">/);
+      assert.match(html, /id="skipMain"/);
+      assert.match(html, /id="searchSubmit"/);
+      assert.match(html, /id="boot"/);
+      const scripts = [...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)];
+      assert.ok(scripts.length > 0);
+      for (const script of scripts) new vm.Script(script[1], { filename: "index.html" });
+      const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]).filter(id => !id.includes(" "));
+      assert.equal(new Set(ids).size, ids.length, "Identifiants HTML dupliques");
+      assert.match(html, /aria-expanded/);
+      assert.match(html, /aria-controls/);
+    });
+
     await check("Authentification, comptes uniques et routes protegees", async () => {
       const icon = await fetch(base + "/favicon.svg");
       assert.equal(icon.status, 200);
@@ -785,7 +806,7 @@ async function main() {
       assert.ok(noticeIndexes.some(i => i.key.recipientId === 1 && i.key.readAt === 1));
       await assert.rejects(db.collection("notifications").insertOne({ type: "invalid" }), e => e.code === 121);
     });
-    console.log("\nRESULTAT : " + passed + "/23 groupes de tests reussis.");
+    console.log("\nRESULTAT : " + passed + "/24 groupes de tests reussis.");
   } finally {
     try {
       if (child) {

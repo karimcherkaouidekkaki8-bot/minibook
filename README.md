@@ -238,6 +238,14 @@ node scripts/set-admin.cjs --revoke mon_compte
 
 Vérifier la base configurée avant d'exécuter ces commandes. Les comptes existants sans rôle et les nouveaux inscrits sont membres ordinaires. Aucun formulaire public n'autorise l'élévation de privilèges. La rubrique **Moderation**, visible aux administrateurs, utilise des routes contrôlées côté serveur : file paginée, compteurs par statut, classement sans suite, traitement et retrait de publication (suppression en cascade des interactions, favoris, notifications et média). Les décisions conservent l'identifiant du modérateur et l'horodatage ; la prise en charge conditionnelle limite les conflits entre modérateurs. Les messages privés ne sont pas accessibles par ces routes. Cette version ne suspend pas les comptes et ne comporte pas de recours ; un signalement de profil peut être examiné ou classé sans suite. Le traitement n'est pas transactionnel sur plusieurs collections, et les fichiers déjà téléchargés ne peuvent pas être rappelés.
 
+## Interface adaptative et finitions UX
+
+Le thème clair/sombre est conservé ; les icônes de navigation sont dessinées localement sans bibliothèque externe. En dessous de 800 px, une barre fixe affiche Home, Explore, Notifications, Messages et More. More donne accès aux autres rubriques, au compte et à la modération si le rôle le permet. La messagerie mobile sépare la liste et le fil, avec retour aux conversations. Les liens restent des routes hash et les autorisations restent contrôlées côté serveur.
+
+L'interface initialise un état de chargement, indique les erreurs de connexion, affiche une page de contenu indisponible, ajoute les notifications d'état, améliore la navigation clavier (lien d'évitement, fermeture Escape du menu, focus visible), le compteur de caractères, les libellés d'actions, le titre des pages, et prévient les doubles soumissions d'authentification. Une déconnexion qui échoue n'est plus annoncée comme réussie.
+
+Recette visuelle conseillée : tester les dimensions 360 × 800, 768 × 1024 et 1440 × 900 dans les outils de développement, les deux thèmes, l'accès à chaque rubrique depuis More, le clavier (Tab, Entrée, Escape), le changement de conversation, les erreurs réseau et le chargement des médias. Le test automatisé de livraison HTML vérifie la structure et la syntaxe du script, pas le rendu visuel ni la conformité complète WCAG.
+
 ## Tests d'intégration locaux
 
 Avec MongoDB local démarré et les dépendances installées, lancer :
@@ -246,7 +254,7 @@ Avec MongoDB local démarré et les dépendances installées, lancer :
 npm test
 ```
 
-Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée trois utilisateurs fictifs, exécute vingt-trois groupes de tests API et MongoDB, puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
+Le script `tests/integration.cjs` démarre un second serveur sur un port disponible. Il utilise **uniquement** MongoDB local (127.0.0.1:27017) et une base aléatoire `minibook_test_...`, sans lire le fichier `.env` du projet. Il prépare les collections, crée trois utilisateurs fictifs, exécute vingt-quatre groupes de tests API et MongoDB, puis arrête ce serveur et supprime uniquement cette base temporaire (même en cas d'échec ordinaire). La base de travail `social` reste intacte. En cas d'arrêt brutal du processus, la base temporaire peut rester présente.
 
 Les vérifications couvrent l'authentification, le profil, les hashtags et leur pagination, les likes et commentaires, les agrégations statistiques, les photos GridFS, la messagerie privée, les index, la validation MongoDB, l'édition des publications, la confidentialité des notifications, les favoris privés, la recherche avancée, la révocation de sessions et le changement de mot de passe. Elles ne remplacent pas les tests visuels du navigateur ni un audit de sécurité complet.
 
